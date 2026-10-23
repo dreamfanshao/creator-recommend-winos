@@ -1,0 +1,1 @@
+export type AiCall={id:string;model:string;stage?:string;latencyMs?:number;startedAt:string;finishedAt?:string;state:string;promptTokens:number|null;completionTokens:number|null;totalTokens:number|null;error?:string;action?:string;schemaIssues?:{code:string;path:(string|number)[]}[]};

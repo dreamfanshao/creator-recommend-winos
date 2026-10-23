@@ -1,0 +1,101 @@
+{
+  "testedAt": "2026-10-20T11:01:56Z",
+  "runId": "b3f75339-f384-4367-9ad5-0d4b4fe0eeab",
+  "jobId": "bfeccb43-c71e-498a-a0d7-881c56c7b5e7",
+  "state": "completed",
+  "target": 1,
+  "accepted": 1,
+  "countryRequired": "US",
+  "theme": "beauty_skincare",
+  "source": "empty-query /explore/ grid",
+  "seeds": [
+    "roseandben",
+    "makeupbynikkilarose",
+    "alexandra_anele",
+    "katiejanehughes",
+    "christendominique"
+  ],
+  "account": "los***",
+  "counts": {
+    "gridCandidates": 54,
+    "postPages": 20,
+    "profilesRead": 4,
+    "profilesEvaluated": 4,
+    "accepted": 1,
+    "countryRejected": 3
+  },
+  "qualified": [
+    {
+      "username": "ashleykaylamakeup",
+      "url": "https://www.instagram.com/ashleykaylamakeup/",
+      "source": "explore",
+      "country": "US",
+      "verdict": "accepted",
+      "reason": "Bio mentions macro eye & lip tutorials and makeup artist keywords, and About confirms US location."
+    }
+  ],
+  "countryRejected": [
+    {
+      "username": "bloombeauty_ss",
+      "countryEvidence": "India"
+    },
+    {
+      "username": "sanjpickss",
+      "countryEvidence": "India"
+    },
+    {
+      "username": "makeupbysfnn",
+      "countryEvidence": "Bangladesh"
+    }
+  ],
+  "sessionMode": "restored existing authenticated session; no password/TOTP submission; no new training or social interactions",
+  "runtime": ".local-review/runtime-r54b",
+  "checks": {
+    "r53R54Independent": {
+      "tests": 16,
+      "pass": 16,
+      "fail": 0,
+      "exit": 0
+    },
+    "r54FirstFull": {
+      "tests": 402,
+      "pass": 401,
+      "fail": 1,
+      "exit": 1,
+      "failure": "drawer header overflow; repaired in R54b"
+    },
+    "r54bIndependentUI": {
+      "tests": 2,
+      "pass": 2,
+      "fail": 0,
+      "exit": 0
+    },
+    "r54bFinalFull": {
+      "tests": 403,
+      "pass": 402,
+      "fail": 0,
+      "cancelled": 1,
+      "exit": 1,
+      "outcome": "r41-ui timed out and was cancelled; full check did not pass",
+      "log": ".local-review/r54b-full-check-first.log"
+    },
+    "r54bTimeoutDiagnostic": {
+      "tests": 1,
+      "pass": 1,
+      "fail": 0,
+      "cancelled": 0,
+      "log": ".local-review/r54b-ui-timeout-diagnostic.log",
+      "scope": "isolated, step-instrumented original UI test; does not resolve prior full-suite timeout"
+    },
+    "reportingFix": {
+      "files": [
+        "scripts/check.mjs",
+        "scripts/check-report.mjs"
+      ],
+      "verified": "actual controlled node:test failure and timeout output preserves cancellation, error and failure details",
+      "changesRuntime": false
+    }
+  },
+  "limitation": "Single successful sample after prior directed training; does not prove training causality, a minimum delay, or success rate at scale.",
+  "remainingIssue": "Full-suite r41-ui cancellation at its 180-second timeout was not reproduced by isolated diagnostic run; exact await and cause remain unconfirmed."
+}

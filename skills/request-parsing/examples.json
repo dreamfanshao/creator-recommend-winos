@@ -1,0 +1,4 @@
+[
+ {"input":{"request":"找 20 个美国做手机和数码测评的个人博主，不要品牌官方号"},"output":{"country":"US","target":20,"themeId":"consumer_technology","subtopics":["smartphone_reviews","gadget_reviews"],"styleTraits":[],"keywords":["phone review","smartphone review","tech review","gadget unboxing"],"exclusions":["official brand accounts"],"needsClarification":[]},"note":"explicit country, count and exclusion"},
+ {"input":{"request":"找一些粉丝 1 万到 10 万的健身博主"},"output":{"country":null,"target":null,"themeId":"fitness_sport","subtopics":["strength_training"],"styleTraits":[],"keywords":["workout","gym routine","fitness tips"],"exclusions":[],"needsClarification":["粉丝区间不是可识别的筛选字段，请确认是否只按主题筛选"]},"note":"unsupported follower range goes to needsClarification"}
+]

@@ -1,0 +1,5 @@
+[
+ {"input":{"desired":{"themeId":"consumer_technology"},"card":"@techwithjo | cover: hand holding a new phone next to its box, overlay text 'iPhone 17 Pro — worth it?'"},"output":{"verdict":"accepted","brandAccount":false,"captionEvidence":{"source":"image_ocr","text":"iPhone 17 Pro — worth it?"}},"note":"product visible + readable headline"},
+ {"input":{"desired":{"themeId":"consumer_technology"},"card":"@gadgetdeals_hub | cover: three earbuds renders, '$19.99 TODAY ONLY'"},"output":{"verdict":"rejected","brandAccount":true,"excludedContent":true},"note":"deal page, not a creator"},
+ {"input":{"desired":{"themeId":"consumer_technology"},"card":"@sam.daily | cover: selfie at the beach, caption 'new camera who dis'"},"output":{"verdict":"unknown"},"note":"caption hint without visual product evidence"}
+]

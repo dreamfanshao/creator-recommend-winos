@@ -1,0 +1,76 @@
+{
+  "at": "2026-10-20T03:18:05.567Z",
+  "finishedAt": "2026-10-20T03:21:26.754Z",
+  "success": true,
+  "newCollection": false,
+  "profileReads": 0,
+  "purchases": false,
+  "judgements": [
+    {
+      "key": "DYoNgpWpMc2",
+      "author": "ankitgupta.ai",
+      "captionExcerpt": "Google just dropped 5 game-changing AI updates! 🚀 From cinematic video generation to smart glasses, here’s everything you need to know in 60 seconds.",
+      "visualEvidence": "A screenshot of an Instagram post featuring a man speaking and a document overlay with text about 'complex tasks', consistent with a tech news or review format.",
+      "visualMatchesTheme": true,
+      "captionSupportsTheme": true,
+      "verdict": "matched",
+      "confidence": 1,
+      "reason": "The caption explicitly mentions 'AI updates', 'cinematic video generation', and 'smart glasses', which aligns directly with the consumer technology theme.",
+      "excludedContent": false,
+      "restrictionVisible": false
+    }
+  ],
+  "before": {
+    "day": "2026-10-19",
+    "likes": 0,
+    "saves": 0,
+    "follows": 5,
+    "profileReads": 51,
+    "collectSessions": 4
+  },
+  "progress": {
+    "state": "completed",
+    "stage": "light",
+    "surfaces": [
+      "keyword_search"
+    ],
+    "plan": {
+      "basis": "shared_seed_content",
+      "keywords": [
+        "tech product reviews",
+        "gadget technology news"
+      ]
+    },
+    "keywordObserved": 1,
+    "topicalObserved": 1,
+    "directed": false,
+    "observed": 1,
+    "watchedSeconds": 18,
+    "judged": 1,
+    "matched": 1,
+    "likesConfirmed": 1,
+    "likeAttempts": 1,
+    "follows": 0,
+    "saves": 1,
+    "items": [
+      {
+        "surface": "keyword_search",
+        "author": "ankitgupta.ai",
+        "key": "DYoNgpWpMc2",
+        "watched": 18,
+        "verdict": "matched",
+        "liked": true,
+        "saved": true
+      }
+    ],
+    "stopReason": "主题搜索只观察到 1 条，未计为定向养号"
+  },
+  "after": {
+    "likes": 1,
+    "saves": 1,
+    "follows": 5,
+    "profileReads": 51,
+    "collectSessions": 4,
+    "restricted": false
+  }
+}

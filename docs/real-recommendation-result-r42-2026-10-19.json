@@ -1,0 +1,82 @@
+{
+  "at": "2026-10-20T03:01:07.010Z",
+  "run": {
+    "id": "d4aeab9e-6517-467b-b08f-d2994e0bac2f",
+    "state": "completed",
+    "accepted": 1,
+    "target": 1,
+    "message": "已获得 1 位合格博主"
+  },
+  "createdVia": "admin_http",
+  "existingResultsCopied": 0,
+  "unauthenticatedStatus": 401,
+  "resultsStatus": 200,
+  "results": [
+    {
+      "id": "44390477-6df6-44a0-a8a8-0d1179db55b1",
+      "username": "joomatv",
+      "profile_url": "https://www.instagram.com/joomatv/",
+      "source": "explore",
+      "label": "Explore grid post",
+      "full_name": "Karim Jooma",
+      "verdict": "accepted",
+      "reason": "Bio lists specific tech brands and devices relevant to gadget reviews, and the 'About' section confirms location in the United States.",
+      "country": "US",
+      "followers": 3370,
+      "stage": "verified",
+      "rule_code": null,
+      "evidence_level": "cover_and_caption",
+      "cover_evidence": "An iPad connected to a keyboard case sitting on a desk with a monitor in the background, depicting a mobile workstation setup.",
+      "caption": "You can turn your iPad into a MacBook without breaking the bank! Use my code (JOOMA25ANI) to get 25% off. 💻🔥",
+      "created_at": "2026-10-20T03:00:10.321Z",
+      "in_scope": true
+    }
+  ],
+  "jobId": "c306d8b6-6b8b-42b9-b670-a0efae719b31",
+  "observations": 56,
+  "uniqueAuthors": 47,
+  "training": {
+    "seedProfilesVisited": 4,
+    "seedPostsViewed": 12,
+    "newFollowsConfirmed": 0,
+    "likesConfirmed": 0,
+    "savesConfirmed": 0,
+    "interactionFailure": "like:action_bar_count_0",
+    "directedBrowsing": true,
+    "platformInterestShiftProven": false
+  },
+  "verificationEvidence": {
+    "id": "f1081bfa6348e870a50c",
+    "url": "https://www.instagram.com/joomatv/",
+    "items": [
+      {
+        "id": "f1081bfa6348e870a50c:0",
+        "kind": "ui",
+        "text": "joomatv Karim Jooma 135 posts 3,370 followers 379 following Digital creator Premium Tech Videos 📲🍎✝️ linktr.ee/JOOMATV Apple ESR Asus Lume Cube Edifier Nyxi Rode HBADA Nintendo Fenge SmallRig Anker Sony"
+      },
+      {
+        "id": "f1081bfa6348e870a50c:1",
+        "kind": "metadata",
+        "text": "135 posts"
+      },
+      {
+        "id": "f1081bfa6348e870a50c:2",
+        "kind": "metadata",
+        "text": "3,370 followers"
+      },
+      {
+        "id": "f1081bfa6348e870a50c:3",
+        "kind": "metadata",
+        "text": "379 following"
+      },
+      {
+        "id": "f1081bfa6348e870a50c:4",
+        "kind": "about",
+        "text": "Account based in United States"
+      }
+    ],
+    "username": "joomatv",
+    "observedAt": "2026-10-20T03:01:03.112Z",
+    "evidenceScope": "visible_profile_text"
+  }
+}

@@ -1,0 +1,54 @@
+{
+  "name": "creator-recommend-winos",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Instagram creator recommendation on a cloud Windows server: BitBrowser profiles + residential proxies + Playwright CDP.",
+  "scripts": {
+    "dev": "concurrently -k -n api,web \"pnpm dev:api\" \"pnpm dev:web\"",
+    "dev:api": "tsx --tsconfig tsconfig.server.json watch server/main.ts",
+    "dev:web": "vite --host 127.0.0.1",
+    "build": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.server.json && vite build",
+    "start": "node dist/server/main.js",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc -p tsconfig.server.json --noEmit && tsc -p tsconfig.tests.json --noEmit",
+    "test": "tsx --tsconfig tsconfig.server.json --test --test-concurrency=1 tests/*.test.ts",
+    "setup": "tsx scripts/setup.ts",
+    "bit:probe": "tsx --tsconfig tsconfig.server.json scripts/bit-probe.ts",
+    "eval": "tsx --tsconfig tsconfig.server.json scripts/eval.ts",
+    "skills:export-feedback": "tsx --tsconfig tsconfig.server.json scripts/export-feedback.ts",
+    "check": "pnpm typecheck && pnpm test && pnpm build",
+    "check:local": "node scripts/check.mjs"
+  },
+  "dependencies": {
+    "@ant-design/icons": "5.6.1",
+    "@electric-sql/pglite": "0.3.16",
+    "@nestjs/common": "11.2.7",
+    "@nestjs/core": "11.2.7",
+    "@nestjs/platform-express": "11.2.7",
+    "antd": "5.29.3",
+    "dotenv": "17.4.2",
+    "express": "5.2.1",
+    "helmet": "8.3.0",
+    "pg": "8.23.1",
+    "playwright": "1.64.0",
+    "react": "19.3.0",
+    "react-dom": "19.3.0",
+    "reflect-metadata": "0.2.2",
+    "rxjs": "7.8.2",
+    "zod": "4.6.5"
+  },
+  "devDependencies": {
+    "@types/express": "5.0.6",
+    "@types/node": "24.19.1",
+    "@types/pg": "8.23.1",
+    "@types/react": "19.3.0",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "5.2.0",
+    "concurrently": "9.2.5",
+    "tsx": "4.23.15",
+    "typescript": "5.9.3",
+    "vite": "7.3.7"
+  },
+  "engines": {
+    "node": ">=22.12.0 <25"
+  }
+}

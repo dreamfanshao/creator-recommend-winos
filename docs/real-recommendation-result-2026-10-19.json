@@ -1,0 +1,30 @@
+{
+  "at": "2026-10-19T12:43:06.562Z",
+  "runId": "1a545d79-50f0-461f-b781-dac35f378632",
+  "jobId": "42a041e4-acad-44aa-8908-877525428673",
+  "state": "completed",
+  "accepted": 1,
+  "collection": "Instagram /explore/ blank-query grid scrolling",
+  "testsPassed": 279,
+  "typechecksPassed": 3,
+  "results": [
+    {
+      "id": "a8d3665f-6a75-4731-9f80-512d3109fca1",
+      "username": "milesabovetech",
+      "profile_url": "https://www.instagram.com/milesabovetech/",
+      "source": "explore",
+      "label": "Explore grid post",
+      "full_name": "MilesAboveTech",
+      "verdict": "accepted",
+      "reason": "Bio explicitly states 'Your Tech Guy' and location, supported by 'Account based in United States'.",
+      "country": "US",
+      "followers": null,
+      "stage": "verified",
+      "rule_code": null,
+      "evidence_level": "cover_and_caption",
+      "cover_evidence": "A person holding a dark blue laptop with the Microsoft logo, featuring a clear text overlay reading 'Surface Laptop Ultra'.",
+      "caption": "Unboxing the Surface Laptop Ultra #surface #surfacelaptopultra #unboxing #tech #techgadgets",
+      "created_at": "2026-10-19T12:38:11.749Z"
+    }
+  ]
+}

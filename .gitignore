@@ -1,0 +1,16 @@
+node_modules
+dist/
+.env
+.data/
+*.creator-db.lock
+*.log
+evals/reports/
+evals/feedback-export/
+.local-review/
+.data-test-review*/
+.env.*
+!.env.example
+accounts.txt
+.pnpm-store/
+.DS_Store
+outputs/

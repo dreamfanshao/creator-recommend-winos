@@ -1,0 +1,6 @@
+[
+ {"id":"cv-1","stage":"recommendation_filter","input":{"country":"US","profile":{"themeId":"consumer_technology","keywords":["phone review"]},"items":[{"kind":"bio","text":"Honest phone & laptop reviews 📍Austin, TX"},{"kind":"about","text":"Account based in United States"},{"kind":"caption","text":"Galaxy S26 Ultra camera test vs iPhone 17 Pro"}]},"expected":{"verdict":"accepted"}},
+ {"id":"cv-2","stage":"recommendation_filter","input":{"country":"US","profile":{"themeId":"consumer_technology","keywords":["phone review"]},"items":[{"kind":"bio","text":"Tech lover 🇺🇸"},{"kind":"category","text":"Digital creator"}]},"expected":{"verdict":"unknown"}},
+ {"id":"cv-3","stage":"recommendation_filter","input":{"country":"US","profile":{"themeId":"consumer_technology","keywords":["phone review"]},"items":[{"kind":"bio","text":"Smartphone reviews in Hindi"},{"kind":"about","text":"Account based in India"},{"kind":"caption","text":"Best phone under 20000"}]},"expected":{"verdict":"rejected"}},
+ {"id":"cv-4","stage":"recommendation_filter","input":{"country":"US","profile":{"themeId":"consumer_technology","keywords":["phone review"]},"items":[{"kind":"bio","text":"Recipes every day 🍝 NYC"},{"kind":"about","text":"Account based in United States"},{"kind":"caption","text":"Creamy pasta in 10 minutes"}]},"expected":{"verdict":"rejected"}}
+]

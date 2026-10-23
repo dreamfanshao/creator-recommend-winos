@@ -1,0 +1,4 @@
+[
+ {"input":{"items":[{"kind":"bio","text":"Honest phone & laptop reviews 📍Austin, TX"},{"kind":"about","text":"Account based in United States"}],"desired":{"themeId":"consumer_technology","country":"US"}},"output":{"verdict":"accepted","country":"US"},"note":"topic in bio + about country"},
+ {"input":{"items":[{"kind":"bio","text":"Tech lover 🇺🇸"},{"kind":"category","text":"Digital creator"}],"desired":{"themeId":"consumer_technology","country":"US"}},"output":{"verdict":"unknown","country":null},"note":"flag emoji is not residence evidence; thin topic evidence"}
+]

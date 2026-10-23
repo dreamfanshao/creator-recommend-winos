@@ -1,0 +1,415 @@
+{
+  "runId": "b3f75339-f384-4367-9ad5-0d4b4fe0eeab",
+  "testDate": "2026-10-20",
+  "uiUrl": "http://127.0.0.1:3101/",
+  "browser": "ego lite",
+  "taskSpaceId": 1,
+  "seeds": [
+    "roseandben",
+    "makeupbynikkilarose",
+    "alexandra_anele",
+    "katiejanehughes",
+    "christendominique"
+  ],
+  "topic": "美妆护肤",
+  "target": 1,
+  "mode": "quick",
+  "interactionAuthorization": {
+    "seedFollows": 5,
+    "likes": 3,
+    "saves": 4
+  },
+  "status": "r50_all_quota_batches_completed_zero_qualified_r51_review",
+  "qualifiedCreators": [],
+  "actualRuntimeForLogin": "runtime-r43",
+  "observedSteps": [
+    "created_via_system_ui",
+    "new_stock_account_selected",
+    "old_tech_account_not_assigned",
+    "profile_provisioned",
+    "one_manual_ui_first_login",
+    "egress_verified_88",
+    "login_information_rejected",
+    "replacement_attempt_waiting_for_proxy",
+    "new_38_proxy_imported_via_ui",
+    "kol_auto_provisioned",
+    "browser_egress_verified_38",
+    "pre_submit_ssh_tunnel_exit_255",
+    "r45_recovery_fix_sent_to_original_claude"
+  ],
+  "login": {
+    "accountMask": "tam***",
+    "verdict": "login_information_rejected",
+    "triage": "ip_network_review",
+    "passwordSubmissions": 1,
+    "causeConfirmed": false
+  },
+  "notExecuted": [
+    "beauty_warmup",
+    "beauty_explore_collection",
+    "beauty_profile_verification"
+  ],
+  "resources": {
+    "140": "SOCKS5 handshake failed from Windows, curl 97",
+    "88": "US egress verified and public Instagram GET 200; login rejected; cause unknown",
+    "freeProxies": 0,
+    "38": "SOCKS5 US Los Angeles egress verified from browser; pre-submit SSH transport failure; login verdict not obtained"
+  },
+  "fixes": {
+    "topicOwnership": "explicit topic_run_id; no retrospective inference",
+    "seedReads": "daily budget selection and per-completed-read accounting",
+    "fullCheck": {
+      "tests": 315,
+      "pass": 315,
+      "fail": 0,
+      "exit": 0,
+      "serial": true,
+      "seconds": 464.1
+    },
+    "independentMigration": "passed, memory only, repeated twice",
+    "domRedirectFixture": {
+      "problem": "HTTP redirect follow-up bypassed mock; real-network dependency confirmed",
+      "fix": "client-side local fixture redirect; assert both pages mocked and no unrouted request",
+      "independentRetest": {
+        "pass": 1,
+        "fail": 0,
+        "exit": 0
+      }
+    },
+    "build": {
+      "passed": true,
+      "serverJsIndependentlyMatched": 61,
+      "runtime": "runtime-r44",
+      "frontendUnchanged": true
+    }
+  },
+  "evidence": [
+    ".local-review/r44-ui-login-result.json",
+    ".local-review/r44-proxy-readonly.json",
+    ".local-review/r44-proxy140-followup.json",
+    ".local-review/r44-migration-result.json",
+    ".local-review/r44-ui-account-counters.json",
+    ".local-review/r45-ui-kol-counters.json",
+    ".local-review/r45-ui-new-proxy-state.json",
+    ".local-review/r45-ssh-stability.json",
+    ".local-review/r45-ui-kol-retry-result.json",
+    ".local-review/r45-ui-run-after-retry.json"
+  ],
+  "actualCounters": {
+    "proxyLocalDay": "2026-10-19",
+    "sessions": 1,
+    "passwordSubmissions": 1,
+    "warmupSessions": 0,
+    "collectSessions": 0,
+    "likes": 0,
+    "follows": 0,
+    "profileReads": 0
+  },
+  "replacementProxy": {
+    "userAuthorized": true,
+    "ip": "38.64.83.41",
+    "protocol": "socks5",
+    "country": "US",
+    "timezone": "America/Los_Angeles",
+    "publicInstagramStatus": 200,
+    "importStatus": "imported_via_ui",
+    "id": "e054527f-365e-47dd-b1e9-31ec9bb708f3"
+  },
+  "replacementLogin": {
+    "accountMask": "kol***",
+    "schedule": "automatic",
+    "profileId": "c42318153f5b476ea5ade6d9beb89f83",
+    "runtime": "runtime-r44",
+    "state": "failed",
+    "jobId": "a3aa9949-14f3-4641-a1c7-2a059f9f37a0",
+    "reportedCode": "page_changed",
+    "transportEvidence": "ssh_tunnel_down exit=255, 3ms before failure",
+    "passwordSubmissions": 0,
+    "everLoggedIn": false,
+    "retry": {
+      "jobId": "1ec694f1-bc33-4eba-85db-bbbe4e2900d2",
+      "start": "manual_login_via_accounts_ui",
+      "runtime": "runtime-r45",
+      "state": "failed",
+      "recovery": "automatic_orchestrator_strict_zero_submission",
+      "sameProxyAndProfile": true,
+      "result": "login_information_rejected",
+      "passwordSubmissions": 1,
+      "totpReached": false,
+      "causeConfirmed": false,
+      "sshTransportStayedUp": true
+    },
+    "currentAccountStatus": "ip_network_review"
+  },
+  "r45": {
+    "state": "final_checks_passed_real_login_blocked",
+    "fullCheckLog": "r45-check3.log",
+    "independentCompile": "passed",
+    "compiledServerModules": 62,
+    "changedModules": 7,
+    "runtimeDeployed": true,
+    "releaseReviewClaim": "old runtime already returned; verified behavior, additional audit only",
+    "freezeFiles": 126,
+    "independentlyMatchedServerJs": 62,
+    "focusedTests": {
+      "loginPolling": 51,
+      "firstLoginRecovery": 7
+    },
+    "fullCheck": {
+      "tests": 327,
+      "pass": 327,
+      "fail": 0,
+      "exit": 0,
+      "seconds": 483.7,
+      "serial": true
+    },
+    "integrity": {
+      "runtimeFiles": 126,
+      "sourceFiles": 106,
+      "unchanged": true
+    }
+  },
+  "actualCurrentState": {
+    "runId": "b3f75339-f384-4367-9ad5-0d4b4fe0eeab",
+    "accepted": 0,
+    "target": 1,
+    "accountLoggedIn": true,
+    "activeRealJob": false,
+    "next": "Claude assessing one US-reference-only directed experiment and correcting misleading verify-active status; no repeated keyword training queued"
+  },
+  "r46": {
+    "runtime": "runtime-r46",
+    "frozenFiles": 128,
+    "independentMatchedJs": 63,
+    "migration": "memory only; repeated twice; existing rows/counters preserved",
+    "focusedTests": 9,
+    "independentEmptySourceRegression": {
+      "before": "fail: source not in run",
+      "after": "pass 1/1"
+    },
+    "fullCheck": {
+      "tests": 337,
+      "pass": 337,
+      "fail": 0,
+      "exit": 0,
+      "seconds": 551.2,
+      "serial": true
+    },
+    "sourceAccountMask": "kol***",
+    "targetAccountMask": "los***",
+    "targetAccountId": "d5347f85-d957-4c99-9f30-73b566374fbd",
+    "proxyId": "e054527f-365e-47dd-b1e9-31ec9bb708f3",
+    "oldProfileArchived": "3343bf8cb00b47459e5284706e157219",
+    "newProfile": "ba139e2a18ed44ea8212713008b35964",
+    "provisionJob": "d118ffd2-55e7-4b5c-9a97-8777766ea3df",
+    "loginJob": "9ae4dac3-2e25-4ad4-804a-9d7c6281756c",
+    "loginTrigger": "explicit accounts UI button after profile_created and hold verified",
+    "integrity": {
+      "sourceAndTests": 108,
+      "runtimeFiles": 128,
+      "unchanged": true
+    },
+    "loginState": "done",
+    "loginResult": {
+      "loggedIn": true,
+      "status": "warming",
+      "reason": "first_login_ok",
+      "manualLoginHoldCleared": true,
+      "finishedAt": "2026-10-20T06:34:57.781Z"
+    },
+    "seedReadJob": "25fea5a2-9dee-4b33-b8c2-c429bffbfabb",
+    "seedReadResult": {
+      "read": 5,
+      "seeds": 5,
+      "skipped": {}
+    },
+    "quickJob": "c68d06f3-5609-4df7-8baa-acefa939dc94",
+    "quickStartedAt": "2026-10-20T06:39:05Z",
+    "quickResult": {
+      "state": "failed",
+      "code": "page_changed_before_click",
+      "finishedAt": "2026-10-20T06:57:27.289Z",
+      "exactOperation": "not_logged",
+      "seedsVisited": 5,
+      "seedPostsWatched": 11,
+      "followsConfirmed": 4,
+      "likesConfirmed": 1,
+      "collectionStarted": false,
+      "restrictionObserved": false,
+      "sshDropped": false
+    }
+  },
+  "r47": {
+    "runtime": "runtime-r47",
+    "jobId": "bb7fa4a7-f6c3-47a7-8016-e0b97a371dc2",
+    "runId": "b3f75339-f384-4367-9ad5-0d4b4fe0eeab",
+    "sourceJob": "c68d06f3-5609-4df7-8baa-acefa939dc94",
+    "accountId": "d5347f85-d957-4c99-9f30-73b566374fbd",
+    "confirmedAt": "2026-10-20T07:14:07Z",
+    "finishedAt": "2026-10-20T07:25:05.424Z",
+    "directedProof": {
+      "seeds": 5,
+      "posts": 11,
+      "minDwellSeconds": 150,
+      "follows": 4
+    },
+    "collected": {
+      "exploreTiles": 56,
+      "postPageReads": 20,
+      "postRecordMissing": 0,
+      "notRead": 0,
+      "observations": 56,
+      "withCover": 56,
+      "withCaption": 55,
+      "verifyPending": 1
+    },
+    "verified": {
+      "read": 1,
+      "evaluated": 1,
+      "accepted": 0,
+      "rejectedUsername": "thehotblend",
+      "reason": "About this account explicitly United Kingdom; requested US"
+    },
+    "localCheck": {
+      "passed": 350,
+      "failed": 0,
+      "exit": 0,
+      "seconds": 538.2
+    },
+    "r47bCheckAfterFrozenRuntime": {
+      "passed": 351,
+      "failed": 0,
+      "exit": 0,
+      "seconds": 510.3
+    },
+    "evidence": ".local-review/r47-ui-result-zero.json"
+  },
+  "r48": {
+    "jobId": "7311db6c-a890-4230-a88f-b74657b2b2a2",
+    "runtime": "runtime-r48",
+    "startedAt": "2026-10-20T07:38:43Z",
+    "failedAt": "2026-10-20T08:04:54.616Z",
+    "errorCode": "internal_error",
+    "training": {
+      "finishedAt": "2026-10-20T07:56:17Z",
+      "observed": 11,
+      "topical": 6,
+      "judged": 5,
+      "matched": 4,
+      "likesAttempted": 3,
+      "likesConfirmed": 3,
+      "savesConfirmed": 4
+    },
+    "exploreCheckpoint": {
+      "records": 61,
+      "pending": 0,
+      "noRecord": 0
+    },
+    "aiFeedCalls": {
+      "completed": 4,
+      "failed": 0
+    },
+    "localCheck": {
+      "passed": 359,
+      "failed": 0,
+      "exit": 0,
+      "seconds": 559.4
+    },
+    "rootCause": "unknown; previous error did not preserve exception site"
+  },
+  "r49": {
+    "runtime": "runtime-r49",
+    "sourceJob": "7311db6c-a890-4230-a88f-b74657b2b2a2",
+    "uiConfirmedAt": "2026-10-20T08:20:28Z",
+    "records": 61,
+    "pending": 0,
+    "targetedIndependentFrozen": {
+      "passed": 8,
+      "failed": 0,
+      "exit": 0
+    },
+    "fullCheck": {
+      "passed": 367,
+      "failed": 0,
+      "exit": 0,
+      "seconds": 544.1
+    },
+    "state": "done",
+    "jobId": "70c0b657-600b-4e0f-ad3c-011b1da571d8",
+    "finishedAt": "2026-10-20T08:27:29.896Z",
+    "verify": {
+      "read": 2,
+      "evaluated": 2,
+      "accepted": 0
+    },
+    "rejected": [
+      {
+        "username": "passion_ofhenna",
+        "location": "India"
+      },
+      {
+        "username": "nikku.s.in",
+        "location": "India"
+      }
+    ]
+  },
+  "candidateInventoryFromUi": {
+    "total": 116,
+    "feed_rejected": 41,
+    "rule_rejected": 7,
+    "rejected": 3,
+    "feed_unknown": 65,
+    "quotaUnjudged": 61,
+    "responseRejectedUnknown": 4,
+    "artifact": ".local-review/r49-ui-all-candidate-stages.json"
+  },
+  "r50": {
+    "runtime": "runtime-r50",
+    "targetedIndependent": {
+      "passed": 6,
+      "failed": 0,
+      "exit": 0
+    },
+    "fullCheck": {
+      "passed": 373,
+      "failed": 0,
+      "exit": 0,
+      "seconds": 559.7
+    },
+    "batches": [
+      {
+        "jobId": "d99b99ad-1b91-4cd5-8c2d-3fb9f37172ce",
+        "judged": 24,
+        "feedRejected": 24,
+        "verifyPending": 0,
+        "finishedAt": "2026-10-20T08:47:24.617Z"
+      },
+      {
+        "jobId": "ffc37a2e-790d-4899-87c1-90da22d97448",
+        "judged": 24,
+        "feedRejected": 23,
+        "verifyPending": 1,
+        "finishedAt": "2026-10-20T08:53:32.894Z",
+        "verifyJob": "2e7f3a2c-0c90-45a7-b985-9f621a1067c0",
+        "verifyAccepted": 0,
+        "verifyRejectedUsername": "shrinath_bhujbal_arts_7008",
+        "verifyRejectLocation": "India"
+      },
+      {
+        "jobId": "e679768d-73da-4a1e-9cc8-13e788461979",
+        "judged": 13,
+        "feedRejected": 13,
+        "verifyPending": 0,
+        "finishedAt": "2026-10-20T08:58:44.870Z"
+      }
+    ],
+    "finalPreview": {
+      "at": "2026-10-20T09:01:10Z",
+      "quotaUnjudged": 0,
+      "otherUnknown": 4,
+      "profileReadsToday": 4,
+      "limit": 25,
+      "confirmDisabled": true
+    }
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "source": "user-provided; country and topic labels are expectations to verify, not collected evidence",
+  "cases": [
+    {
+      "name": "US consumer technology",
+      "request": "寻找与参考主页同类的美国3C数码博主，内容以消费电子、手机、电脑和产品评测为主，不返回参考博主本人",
+      "country": "US",
+      "target": 1,
+      "seeds": ["https://www.instagram.com/ed.techsource/", "https://www.instagram.com/booredatwork/", "https://www.instagram.com/uravgconsumer/", "https://www.instagram.com/andru/", "https://www.instagram.com/austinnotduncan/"]
+    },
+    {
+      "name": "US beauty",
+      "request": "寻找与参考主页同类的美国美妆博主，内容以化妆教程、彩妆技巧和产品评测为主，不返回参考博主本人",
+      "country": "US",
+      "target": 1,
+      "seeds": ["https://www.instagram.com/roseandben/", "https://www.instagram.com/makeupbynikkilarose/", "https://www.instagram.com/alexandra_anele/", "https://www.instagram.com/katiejanehughes/", "https://www.instagram.com/christendominique/"]
+    }
+  ]
+}

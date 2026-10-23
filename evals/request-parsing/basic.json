@@ -1,0 +1,6 @@
+[
+ {"id":"rp-1","stage":"request_parsing","input":{"request":"找 20 个美国做手机和数码测评的个人博主，不要品牌官方号"},"expected":{"themeId":"consumer_technology","country":"US","target":20}},
+ {"id":"rp-2","stage":"request_parsing","input":{"request":"想要英国的护肤和化妆教程博主 30 个"},"expected":{"themeId":"beauty_skincare","country":"GB","target":30}},
+ {"id":"rp-3","stage":"request_parsing","input":{"request":"健身博主，男性力量训练方向"},"expected":{"themeId":"fitness_sport","country":null}},
+ {"id":"rp-4","stage":"request_parsing","input":{"request":"用中文写的美食探店账号"},"expected":{"themeId":"food_cooking","country":null}}
+]
