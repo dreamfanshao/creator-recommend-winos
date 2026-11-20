@@ -1,7 +1,7 @@
 import type {Locator} from 'playwright';
 import {randInt,type Rng} from '../core/util';
 import {profileFromHeader,waitForHeader} from './profile-reader';
-import {POST,URLS} from './selectors';
+import {POST,SIMILAR_BUTTON,SUGGESTED_TITLE_SRC,URLS} from './selectors';
 import type {InstagramPage} from './web-page';
 import {isPreClickAbort} from './human';
 import {log} from '../core/logger';
@@ -77,7 +77,8 @@ export async function watchSeedPosts(ig:InstagramPage,username:string,count:numb
  * "Follow"/"Dismiss" controls — observed 2026-10-19: 9 DIV role=button "Follow"), with the accessible name checked on the
  * same element. Counts and strict locators only — never nth()/first().
  */
-const IN_SUGGESTED=`ancestor::*[ancestor::header and starts-with(normalize-space(string(.)),"Suggested for you")]`;
+// R116: the Japanese list starts with "おすすめ" (title) then "すべて見る"
+const IN_SUGGESTED=`ancestor::*[ancestor::header and (starts-with(normalize-space(string(.)),"Suggested for you") or starts-with(normalize-space(string(.)),"おすすめ"))]`;
 function ownButtons(ig:InstagramPage,username:string,name:RegExp){
  const header=seedHeader(ig,username);
  return header.locator(`xpath=.//button[not(${IN_SUGGESTED})]`).and(header.getByRole('button',{name}));
@@ -118,10 +119,11 @@ export const similarScript=(exclude:string[])=>`((arg) => {
  const main=document.querySelector('main');if(!main)return {n:-1,usernames:[]};
  const reserved=['explore','reels','direct','accounts','stories','p','reel','about','legal'];
  function valid(el){const out=[];el.querySelectorAll('a[href]').forEach(function(a){const m=(a.getAttribute('href')||'').match(/^\\/([A-Za-z0-9._]{1,30})\\/$/);const u=m&&m[1].toLowerCase();if(u&&reserved.indexOf(u)<0&&arg.exclude.indexOf(u)<0&&out.indexOf(u)<0)out.push(u);});return out;}
- const c=Array.from(main.querySelectorAll('div,section,aside,ul')).filter(function(el){return /^\\s*Suggested for you/i.test(el.textContent||'')&&valid(el).length>0;});
+ const title=new RegExp(arg.title,'i');
+ const c=Array.from(main.querySelectorAll('div,section,aside,ul')).filter(function(el){return title.test(el.textContent||'')&&valid(el).length>0;});
  const inner=c.filter(function(el){return !c.some(function(o){return o!==el&&el.contains(o);});});
  return {n:inner.length,usernames:inner.length===1?valid(inner[0]).slice(0,200):[]};
-})(${JSON.stringify({exclude:exclude.map(e=>e.toLowerCase())})})`;
+})(${JSON.stringify({exclude:exclude.map(e=>e.toLowerCase()),title:SUGGESTED_TITLE_SRC})})`;
 
 /**
  * The seed's own "Similar accounts" list. Exactly ONE valid "Suggested for you" container (see similarScript) must
@@ -135,7 +137,7 @@ export async function similarAccounts(ig:InstagramPage,username:string,exclude:S
  if(!await onSeedProfile(ig,username))return {state:'unavailable',usernames:[]};
  const header=seedHeader(ig,username);
  if(await header.count()!==1)return {state:'unavailable',usernames:[]};
- const btn=header.getByRole('button',{name:/^Similar accounts$/i});
+ const btn=header.getByRole('button',{name:SIMILAR_BUTTON});
  if(await btn.count()!==1)return {state:'unavailable',usernames:[]};
  const script=similarScript([...exclude,username]);
  const pre=await ig.page.evaluate(script) as {n:number;usernames:string[]};

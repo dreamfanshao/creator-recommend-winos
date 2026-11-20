@@ -11,14 +11,16 @@ import {Store} from './store';
  * AuthGuard). Only the caller's own tasks are visible; internal states, accounts, proxies and the timeline never leave.
  */
 export const taskInput=z.object({
- // usernames (@name / name) or profile URLs
- seeds:z.array(z.string().trim().min(1).max(200)).min(2).max(10),
+ // usernames (@name / name) or profile URLs; R101: left out = the one-sentence mode (`request`: style + country)
+ seeds:z.array(z.string().trim().min(1).max(200)).max(10).default([]),
+ request:z.string().trim().max(2000).optional(),
  source:z.enum(['explore','reels']).default('explore'),
  target:z.number().int().min(1).max(10000).optional(),
  minutes:z.number().int().min(1).max(10080).optional(),
  webhookUrl:z.string().url().refine(u=>u.startsWith('https://'),'webhook 仅支持 https').optional(),
  idempotencyKey:z.string().regex(/^[a-zA-Z0-9_-]{8,64}$/).optional(),
-}).strict().refine(t=>t.target!==undefined||t.minutes!==undefined,'target（人数）和 minutes（分钟）至少填一个');
+}).strict().refine(t=>t.target!==undefined||t.minutes!==undefined,'target（人数）和 minutes（分钟）至少填一个')
+ .refine(t=>t.seeds.length>=2||(!t.seeds.length&&(t.request??'').length>=3),'seeds 给 2–10 个；或者不给 seeds、用 request 一句话描述风格和国家（至少 3 个字）');
 
 export type TaskState='queued'|'preparing'|'collecting'|'completed'|'cancelled'|'failed';
 const FINAL_MAP:Record<string,TaskState>={completed:'completed',partial:'completed',cancelled:'cancelled',failed:'failed'};
@@ -47,7 +49,7 @@ export class ExternalTasksService{
   const raw=body&&typeof body==='object'?{...body as object}:body;
   if(idempotencyHeader&&raw&&typeof raw==='object'&&!('idempotencyKey' in raw))(raw as any).idempotencyKey=idempotencyHeader;
   const t=taskInput.parse(raw);
-  const run=await this.runs.create({mode:'explore',seeds:t.seeds,via:t.source,
+  const run=await this.runs.create({mode:'explore',seeds:t.seeds,...(t.request?{request:t.request}:{}),via:t.source,
    ...(t.target!==undefined?{target:t.target}:{}),...(t.minutes!==undefined?{minutes:t.minutes}:{}),
    ...(t.webhookUrl?{webhookUrl:t.webhookUrl}:{}),...(t.idempotencyKey?{idempotencyKey:t.idempotencyKey}:{})},'api',apiKeyId);
   return this.get(String((run as {id?:unknown}).id),apiKeyId);

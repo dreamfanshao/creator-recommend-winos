@@ -184,8 +184,8 @@ CREATE TABLE IF NOT EXISTS ai_feedback(
 -- (the per-proxy limit is enforced under a row lock); proxies.account_id stays the primary (first) account.
 ALTER TABLE proxies ADD COLUMN IF NOT EXISTS share_limit integer NOT NULL DEFAULT 1;
 ALTER TABLE proxies DROP CONSTRAINT IF EXISTS proxies_share_limit_check;
--- R60: up to 5 accounts on one explicitly configured proxy.
-ALTER TABLE proxies ADD CONSTRAINT proxies_share_limit_check CHECK(share_limit BETWEEN 1 AND 5);
+-- R60: up to 5 accounts on one explicitly configured proxy; R95 (user decision 2026-10-23): up to 6.
+ALTER TABLE proxies ADD CONSTRAINT proxies_share_limit_check CHECK(share_limit BETWEEN 1 AND 6);
 -- R60: explicit per-proxy policy — parallel browser sessions of DIFFERENT accounts on this proxy (default false = the
 -- R56 strictly serial rule). Only a proxy configured through the sharing entry has it set.
 ALTER TABLE proxies ADD COLUMN IF NOT EXISTS parallel_sessions boolean NOT NULL DEFAULT false;

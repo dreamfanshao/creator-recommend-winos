@@ -140,7 +140,7 @@ test('a password already submitted today: not an infrastructure retry — the ac
  await w.d.close();
 });
 
-test('"only a task makes an account unavailable": a bought account that never logged in (its run failed) is reused by the next run — no purchase; not when a password was submitted for it today',async()=>{
+test('"only a task makes an account unavailable": a bought account that never logged in (its run failed) is reused by the next run — no purchase; also when a password was submitted for it today (R98)',async()=>{
  const w=await world();
  const old=randomUUID(),fresh=randomUUID();
  await w.store.query("INSERT INTO runs(id,source,request,state,target,account_ids,deadline_at) VALUES($1,'ui','{\"mode\":\"explore\",\"seeds\":[]}'::jsonb,'failed',50,$2::jsonb,now()+interval '1 day')",[old,JSON.stringify([fresh])]);
@@ -157,7 +157,9 @@ test('"only a task makes an account unavailable": a bought account that never lo
  await v.store.query("INSERT INTO accounts(id,username,credentials_cipher,source,country,timezone,locale,status,ever_logged_in,proxy_id,host_id,bit_profile_id) VALUES($1,'left_over',$2,'purchase','US',$3,'en-US','provisioned',false,$4,$5,'bit-left')",[fresh2,v.store.vault.seal({}),LA,P38,v.host]);
  await v.store.bumpDay(fresh2,dayIn(LA),{logins:1});
  await create(v);
- assert.equal(v.s.submits,1,'password submitted today → not usable today → buy');
+ // R98 (user decision 2026-10-23: "把这个今天不能登录的冷却去掉"): a password submitted today no longer makes it unusable today
+ assert.equal(v.s.submits,0,'password submitted today → still reused, nothing bought');
+ assert.equal((await v.store.query("SELECT count(*)::int AS n FROM jobs WHERE account_id=$1 AND kind='login' AND state='queued'",[fresh2]))[0].n,1,'its first login is queued');
  await v.d.close();
 });
 

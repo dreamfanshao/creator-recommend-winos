@@ -16,7 +16,7 @@ const snap=(u:string,o:Partial<ProfileSnapshot>={}):ProfileSnapshot=>({status:'o
 type Opts={minutes?:number;authorised?:boolean;lastLoginAgoMs?:number|null;readable?:(u:string)=>boolean;synth?:StyleSynthesis|null;
  targetRate?:(label:string,i:number)=>boolean;measureCount?:(n24:number,max:number)=>number;like?:()=>'liked'|'unconfirmed';reelTarget?:(key:string)=>boolean;
  media?:()=>MediaWatch;evalCandidate?:(u:string)=>{criteriaMet:boolean;matchingPosts:number}|null;tick?:number;deadlineInProfile?:boolean;synthDeadline?:boolean;
- restrictedJudge?:boolean;cancelAt?:string;readsLeft?:number;extensions?:boolean};
+ restrictedJudge?:boolean;cancelAt?:string;readsLeft?:number;extensions?:boolean;save?:()=>'saved'|'already'|'unconfirmed'};
 function fake(o:Opts={}){
  let t=1_000_000_000_000;const start=t,minutes=o.minutes??20;
  let n24=0,profiles=0;
@@ -46,7 +46,7 @@ function fake(o:Opts={}){
   watchMedia:async max=>{const w=o.media?o.media():{kind:'video' as const,watchedSeconds:Math.min(12,max),durationSeconds:12,completed:max>=12};t+=w.watchedSeconds*1000;return w;},
   watch:async s=>{t+=s*1000;await d.guard();},
   like:async()=>{log.likes++;return o.like?o.like():'liked';},
-  save:async()=>{log.saves++;return 'saved';},
+  save:async()=>{log.saves++;return o.save?o.save():'saved';},
   lastFailure:()=>'clicked_no_unlike_5s',
   reels:{open:async()=>true,current:async()=>{const k=`reel${cur.reel}`;return {key:k,author:`r_${cur.reel}`,caption:'',coverUrl:null,surface:'reels'};},
    next:async()=>{log.reelsLeftAt.push(t);cur.reel++;t+=1000;},back:async()=>{cur.reel--;t+=1000;},image:async()=>{t+=500;return 'data:image/jpeg;base64,r';}},
@@ -115,11 +115,11 @@ test('hashtags open the tag page; keywords open the keyword page with the phrase
  assert.ok(!log.openTag.includes('desksetupreview'));
 });
 
-test('caps: likes ≤3, saves ≤4, follows ≤5 and ≥90 s apart, none in the first 8 min after login; Not interested only on non_target',async()=>{
+// R110 (user decision 2026-10-26): no count caps any more — follows stay ≥ 90 s apart and none in the first 8 min after login.
+test('R110 no count caps: follows ≥90 s apart, none in the first 8 min after login; nothing without authorisation; Not interested only on non_target',async()=>{
  const {d,log}=fake({minutes:60});
  const r=await runExploreTraining(d);
- assert.ok(r.interactions.likes<=3&&log.likes<=3);assert.ok(r.interactions.saves<=4&&log.saves<=4);
- assert.ok(log.follows.length<=5);
+ assert.equal(r.interactions.likes,log.likes);assert.equal(r.interactions.saves,log.saves);assert.equal(r.interactions.caps,undefined);
  for(let i=1;i<log.follows.length;i++)assert.ok(log.follows[i].t-log.follows[i-1].t>=TRAIN.followGapMs);
  const fresh=fake({minutes:60,lastLoginAgoMs:60_000});
  const r2=await runExploreTraining(fresh.d);
@@ -127,14 +127,29 @@ test('caps: likes ≤3, saves ≤4, follows ≤5 and ≥90 s apart, none in the 
  assert.ok(r2.seedInjection.some(s=>s.follow==='too_soon_after_login'));
  const none=fake({authorised:false});
  const r3=await runExploreTraining(none.d);
- assert.equal(none.log.follows.length+none.log.likes+none.log.saves+none.log.ni,0);assert.equal(r3.interactions.caps.likes,0);
+ assert.equal(none.log.follows.length+none.log.likes+none.log.saves+none.log.ni,0);assert.equal(r3.interactions.authorised,false);
 });
 
-test('an unconfirmed like stops every later interaction',async()=>{
+// R112 (user decision 2026-10-27: "只停点赞")
+test('the first unconfirmed like stops the likes only; follows and saves go on',async()=>{
  const {d,log}=fake({minutes:60,like:()=>'unconfirmed'});
  const r=await runExploreTraining(d);
- assert.equal(log.likes,1);assert.match(r.interactions.stopped??'',/点赞/);
- const followsAfter=log.follows.length;assert.ok(followsAfter<=1);assert.equal(r.interactions.failures[0].step,'clicked_no_unlike_5s');
+ assert.equal(log.likes,1);assert.equal(r.interactions.stopped,null);assert.match(r.interactions.likesStopped??'',/停止点赞/);
+ assert.ok(log.follows.length>1,'follows go on');assert.ok(log.saves>1,'saves go on');assert.equal(r.interactions.failures[0].step,'clicked_no_unlike_5s');
+ assert.match(r.text,/【互动停止】点赞 未确认/);
+});
+test('after the likes stopped, any further unconfirmed result stops every interaction',async()=>{
+ let saves=0;
+ const {d,log}=fake({minutes:60,like:()=>'unconfirmed',save:()=>++saves>=2?'unconfirmed':'saved'});
+ const r=await runExploreTraining(d);
+ assert.equal(log.likes,1);assert.match(r.interactions.stopped??'',/收藏/);assert.equal(log.saves,2,'no save after the stop');
+ assert.deepEqual(r.interactions.failures.map(f=>f.action),['点赞','收藏']);
+});
+test('an unconfirmed follow first still stops every interaction',async()=>{
+ const {d}=fake({minutes:60});
+ const real=d.followProfile;let n=0;d.followProfile=async u=>++n===1?'unconfirmed':real(u);
+ const r=await runExploreTraining(d);
+ assert.match(r.interactions.stopped??'',/关注/);assert.equal(r.interactions.likesStopped??null,null);
 });
 
 test('authors of target posts are followed ONLY after their own profile passes (criteria, ≥7/9, 30 days); rejected → recorded, not followed',async()=>{

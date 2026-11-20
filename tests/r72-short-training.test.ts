@@ -93,10 +93,10 @@ test('a known exact post code from the history: the seed\'s own grid is opened, 
  assert.deepEqual(s.seedInjection[0].codes,['redhongyi_p3']);assert.equal(trainingSucceeded(s),true);
 });
 
-test('caps already used today: no save / like / follow, the real view alone trains; a too-slow profile read leaves no viewing time → no open attempted, NOT trained',async()=>{
+test('R110: earlier counts of the day hold nothing back (the seed post is saved and liked); a too-slow profile read leaves no viewing time → no open attempted, NOT trained',async()=>{
  const capped=shortSession({target:c=>c==='redhongyi_p3',reinforce:{seed:'redhongyi',codes:[],source:'history_seed:x'},day:{follows:5,likes:3,saves:4}});
  const r=await runExploreTraining(capped.d);
- assert.deepEqual(capped.log.saves,[]);assert.deepEqual(capped.log.likes,[]);
+ assert.ok(capped.log.saves.length>=1&&capped.log.likes.length>=1);
  assert.equal(r.views.effective,1);assert.equal(trainingSucceeded(r),true);
  const slow=shortSession({profileMs:130_000,judgeMs:20_000,target:c=>c==='redhongyi_p3',reinforce:{seed:'redhongyi',codes:[],source:'history_seed:x'}});
  const s=await runExploreTraining(slow.d);

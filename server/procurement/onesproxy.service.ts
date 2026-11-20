@@ -3,6 +3,7 @@ import {randomUUID} from 'node:crypto';
 import {z} from 'zod';
 import {AppError} from '../core/errors';
 import {log} from '../core/logger';
+import {MAX_SHARE_LIMIT} from '../services/proxy-sharing.service';
 import {Store} from '../services/store';
 
 /**
@@ -162,10 +163,10 @@ export class OnesProxyService{
     const pid=randomUUID();
     const expires=Number(x.expired_at_unix)>0?new Date(Number(x.expired_at_unix)*1000).toISOString():null;
     await this.store.query(`INSERT INTO proxies(id,label,protocol,endpoint_cipher,endpoint_hash,country,timezone,locale,exit_ip,expires_at,status,share_limit,parallel_sessions)
-     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'available',5,true)`,[pid,`OnesProxy ${x.country_name??s.location} ${o.order_no}`.slice(0,80),protocol,this.store.vault.seal(endpoint),hash,s.country,s.timezone,s.locale,x.out_ip?String(x.out_ip):null,expires]);
+     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'available',$11,true)`,[pid,`OnesProxy ${x.country_name??s.location} ${o.order_no}`.slice(0,80),protocol,this.store.vault.seal(endpoint),hash,s.country,s.timezone,s.locale,x.out_ip?String(x.out_ip):null,expires,MAX_SHARE_LIMIT]);
     ids.push(pid);
    }
-   await this.store.query("UPDATE proxy_orders SET state='fulfilled',proxy_ids=$2::jsonb,message=$3,updated_at=now() WHERE id=$1",[o.id,JSON.stringify(ids),`已开通并加入代理 ${ids.length} 个（每个最多 5 个账号，并行）`]);
+   await this.store.query("UPDATE proxy_orders SET state='fulfilled',proxy_ids=$2::jsonb,message=$3,updated_at=now() WHERE id=$1",[o.id,JSON.stringify(ids),`已开通并加入代理 ${ids.length} 个（每个最多 ${MAX_SHARE_LIMIT} 个账号，并行）`]);
    log.info('proxy_order_fulfilled',{provider:'onesproxy',orderNo:o.order_no,proxies:ids.length});
   }
  }

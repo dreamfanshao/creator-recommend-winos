@@ -6,14 +6,14 @@ import {log} from '../core/logger';
 import {maskUsername} from '../core/util';
 import {validateSeedLinks} from '../ai/profile-evidence';
 import {AccountDuckService} from '../procurement/account-duck.service';
-import {TRAIN} from './explore-training';
+import {TRAIN,type PoolSeed} from './explore-training';
 import {JobsService} from './jobs.service';
 import {ProxiesService} from './proxies.service';
 import {HANDOFF_HOLD_PREFIX,isHandoffHold} from './sessions';
 import {Store,type AccountRow} from './store';
 import {TotpResumeService,isPreCodeTotpControlFailure} from './totp-resume.service';
 import {TOTP_PENDING_REASONS} from '../domain/account-state';
-import {ACCEPT_SCORE,ExploreStyleMatch,type StyleMatchVerdict} from '../ai/explore-training-intelligence';
+import {ACCEPT_SCORE,cardStyle,ExploreStyleMatch,ExploreTrainingIntelligence,normalizeBrief,regionsConflict,styleCardInput,type StyleCard,type StyleMatchVerdict} from '../ai/explore-training-intelligence';
 import {AiService} from './ai.service';
 import {OnesProxyService} from '../procurement/onesproxy.service';
 import {styleRunSql,trainingGivesStyle} from './style-evidence';
@@ -47,7 +47,19 @@ export const AUTO={retryMs:5*60_000,maxOrdersPerRun:3,loginRetries:3,loginRetryM
  recommendTrainRetries:2};
 /** R81 (user decision 2026-10-22: "会话中途断线不让任务失败"): a recommend session cut by the connection is resumed after
  *  this pause, without a count limit; the account's daily collection limit still pauses the run until its next day. */
-export const SESSION_DROP={errors:['transport_closed','interrupted','session_deadline','ssh_unavailable','bit_unreachable'] as readonly string[],retryMs:90_000};
+/** R99: the requester's description of the wanted creators (the run's request text), '' when none */
+const briefOf=(r:any)=>typeof r?.request?.request==='string'?r.request.request:'';
+/** R101: the style card of a one-sentence run (null = a run with seeds) */
+const cardOf=(r:any):StyleCard|null=>r?.request?.training?.styleCard??null;
+// R100: host_capacity (every window of the host busy / kept) is a pause too — never a reason to fail or drop the account
+export const SESSION_DROP={errors:['transport_closed','interrupted','session_deadline','ssh_unavailable','bit_unreachable','host_capacity'] as readonly string[],retryMs:90_000};
+/**
+ * R112 (user decision 2026-10-27: "断线后自动续上"): a one-sentence training without collection whose session dropped (the
+ * same drops as SESSION_DROP, not its own time limit) is continued after SESSION_DROP.retryMs with what is left of its
+ * minutes; the next session keeps the report (nothing visited there is visited again). At most `max` continuations per
+ * run; less than `minLeftMs` left → no continuation.
+ */
+export const TRAIN_RESUME={errors:SESSION_DROP.errors.filter(e=>e!=='session_deadline'),max:3,minLeftMs:3*60_000};
 // R84 (user decision 2026-10-22): the host not reachable (the SSH tunnel not established, the BitBrowser API not
 // answering) before a session never ends the run either — it is tried again after the same pause, until it works.
 // R82 (user decision 2026-10-22: "不要设置会话时间，没找到一直找"): a session that ran out of its time is never the end of the
@@ -55,7 +67,7 @@ export const SESSION_DROP={errors:['transport_closed','interrupted','session_dea
 /** R92: failures that are never retrained (the account cannot go on / the operator stopped it) */
 const RETRAIN_NEVER:(string|null)[]=['training_restricted','restricted_today','credential_rejected','cancelled',
  'rate_limited','please_wait','action_blocked','challenge','checkpoint','suspended','login_required','email_verification','phone_verification'];
-const INFRA_ERRORS=['ssh_unavailable','bit_rejected','bit_unreachable','bit_http_error','bit_status_unknown','bit_contract_mismatch','cdp_connect_timeout','ambiguous_browser_context','ssh_tunnel_failed','tunnel_failed','profile_busy','proxy_busy','host_busy','host_quota','interrupted','transport_closed'];
+const INFRA_ERRORS=['host_capacity','ssh_unavailable','bit_rejected','bit_unreachable','bit_http_error','bit_status_unknown','bit_contract_mismatch','cdp_connect_timeout','ambiguous_browser_context','ssh_tunnel_failed','tunnel_failed','profile_busy','proxy_busy','host_busy','host_quota','interrupted','transport_closed'];
 /** R86: the stop conditions in words. */
 export function stopText(target:number|null,minutes:number|null){return [target?`获取 ${target} 位`:null,minutes?`获取 ${minutes} 分钟`:null].filter(Boolean).join(' 或 ')+(target&&minutes?'（先到为准）':'');}
 /** R64: a successful training's seeds are compatible with the requested ones (same style family). */
@@ -76,12 +88,21 @@ export function noAccountText(p:Pick){
  return `没有合适账号${other}${busy}`;
 }
 const FINAL=['completed','partial','failed','cancelled'];
+/** R112: the preview's words for the follow gap and for an unconfirmed interaction */
+const gapText=(b:{strategy?:string})=>b.strategy==='similar_direct'?`关注之间隔 ${TRAIN.similarDirect.gapMs[0]/1000}–${TRAIN.similarDirect.gapMs[1]/1000} 秒随机`:`关注之间隔 ${TRAIN.followGapMs/1000} 秒`;
+const STOP_TEXT='点赞第一次未确认只停点赞（关注、收藏继续），再有任一互动未确认即停止全部互动';
 const LIVE=['new','provisioned','logging_in','warming','ready','cooling'];
 
 const seed=z.string().trim().min(1).max(200).transform(v=>/^@?[A-Za-z0-9._]{1,30}$/.test(v)?`https://www.instagram.com/${v.replace(/^@/,'')}/`:v);
 export const trainingInput=z.object({
- /** Reference creators of THIS training (2–10, @name, name or profile URL) — nothing is hard-coded. */
- seeds:z.array(seed).min(2).max(10),
+ /** Reference creators of THIS training (2–10, @name, name or profile URL) — nothing is hard-coded. R101: none = the
+  *  one-sentence mode (request is then required: style + country in one sentence). */
+ seeds:z.array(seed).max(10).default([]),
+ /** R99: the requester's description of the wanted creators (preview: passed to the style comparison). R101: without
+  *  seeds it IS the request — the style card is made from it. */
+ request:z.string().trim().max(2000).optional(),
+ /** R101: the style card as the preview showed it (and the operator corrected it); left out → made from the sentence. */
+ styleCard:styleCardInput.optional(),
  minutes:z.number().int().min(TRAIN.minMinutes).max(TRAIN.maxMinutes).default(TRAIN.defaultMinutes),
  /** The proxy the training account must use (bound explicitly; never another proxy). */
  proxyId:z.string().uuid().optional(),
@@ -95,11 +116,32 @@ export const trainingInput=z.object({
   *  stop conditions: target (creators) and/or minutes (from the run's first collection start) — at least one. */
  recommend:z.object({target:z.number().int().min(1).max(10000).optional(),minutes:z.number().int().min(1).max(10080).optional(),via:z.enum(['explore','reels']).default('explore'),
   collectMinutes:z.number().int().min(10).max(90).default(RECOMMEND.collectMinutes)}).strict().refine(r=>r.target!==undefined||r.minutes!==undefined,'获取推荐需要终止条件：获取人数或获取时长（分钟），至少一项').optional(),
- /** Explicit authorisation for follow / like / save / Not interested within the daily caps (default: watch only). */
+ /** Explicit authorisation for follow / like / save / Not interested — R110: no daily caps (default: watch only). */
  interactions:z.boolean().default(false),
+ /** R111 (user decision 2026-10-26): similar_direct = after the seeds, their similar accounts are followed / saved / liked
+  *  without a check (TRAIN.similarDirect). One-sentence mode only; the full (first) training of the account. */
+ strategy:z.enum(['similar_direct']).optional(),
+ /** R113 (user decision 2026-10-27: "再买一个账号…新号要去创建指纹窗口"): window = the run only prepares the account — bought /
+  *  bound to its proxy, its new window created (random fingerprint, platform account with password and 2FA) — and ends
+  *  there: no first login, no training (the login follows as its own step once the window's pages are checked). */
+ stopAfter:z.enum(['window']).optional(),
  confirm:z.literal(true).optional(),
-}).strict();
-export type TrainingRequest={mode:string;seeds:string[];training:{minutes:number;proxyId:string|null;account:{mode:'purchase'}|{mode:'existing';accountId:string}|{mode:'auto'};interactions:boolean;country:string;purchaseAttemptedAt?:string;
+}).strict().superRefine((b,ctx)=>{
+ if(!b.seeds.length&&(b.request??'').length<3)ctx.addIssue({code:'custom',path:['request'],message:'一句话模式需要需求描述（风格 + 国家，至少 3 个字）；或者给 2–10 个参考博主'});
+ if(b.seeds.length===1)ctx.addIssue({code:'custom',path:['seeds'],message:'参考博主至少 2 个；不填参考博主则用一句话模式'});
+ if(b.styleCard&&b.seeds.length)ctx.addIssue({code:'custom',path:['styleCard'],message:'风格卡只用于一句话模式（不填参考博主）'});
+ if(b.strategy==='similar_direct'&&b.seeds.length)ctx.addIssue({code:'custom',path:['strategy'],message:'相似账号直接互动只用于一句话模式（不填参考博主）'});
+ if(b.strategy==='similar_direct'&&!b.interactions)ctx.addIssue({code:'custom',path:['strategy'],message:'相似账号直接互动需要授权互动（interactions:true）'});
+ if(b.stopAfter&&b.recommend)ctx.addIssue({code:'custom',path:['stopAfter'],message:'只准备账号（建窗口即结束）时不能获取推荐'});
+});
+export type TrainingRequest={mode:string;seeds:string[];training:{
+ /** R101: one-sentence mode — the style card made from the run's request text (seeds empty) */
+ styleCard?:StyleCard;
+ minutes:number;proxyId:string|null;account:{mode:'purchase'}|{mode:'existing';accountId:string}|{mode:'auto'};interactions:boolean;country:string;purchaseAttemptedAt?:string;
+ /** R111: the similar-direct plan (one-sentence mode, full training) */
+ strategy?:'similar_direct';
+ /** R113: the run ends once the account's window exists (no first login, no training) */
+ stopAfter?:'window';
  recommend?:{target:number|null;minScore:number;collectMinutes:number;via?:'explore'|'reels';minutes?:number|null};
  /** R86: when the run first started collecting (the time limit counts from it) */
  collectStartedAt?:string;
@@ -145,9 +187,18 @@ export class ExploreTrainingService{
 
  private parse(body:unknown){
   const b=trainingInput.parse(body);
+  if(!b.seeds.length)return {...b,seeds:[] as string[],brief:b.request!};// R101: one-sentence mode
   const v=validateSeedLinks(b.seeds);
   if(!v.valid)throw new AppError('invalid_seeds',v.problems.join('；'));
-  return {...b,seeds:v.links.filter(l=>l.status==='valid').map(l=>l.username!)};
+  return {...b,seeds:v.links.filter(l=>l.status==='valid').map(l=>l.username!),brief:null as string|null};
+ }
+ /** R101: the style card of a one-sentence request — the one the operator confirmed, else made by the AI from the sentence. */
+ private async card(brief:string,given:ReturnType<ExploreTrainingService['parse']>['styleCard']):Promise<StyleCard>{
+  if(given)return {...given,brief};
+  if(!this.ai)throw new AppError('ai_not_configured','一句话模式需要 AI 生成风格卡（AI 服务未启用）',503);
+  const client=await this.ai.client({runId:null,accountId:null});
+  try{return await new ExploreTrainingIntelligence(client).parseBrief(brief);}
+  catch(e){throw e instanceof AppError?e:new AppError('style_card_failed',`风格卡生成失败（${errorMessage(e).slice(0,120)}），请稍后重试或手动填写风格卡`,502);}
  }
  private async checks(b:ReturnType<ExploreTrainingService['parse']>){
   const failures:string[]=[];
@@ -188,35 +239,42 @@ export class ExploreTrainingService{
  }
  async preview(body:unknown){
   const b=this.parse(body),c=await this.checks(b);
+  const card=b.brief?await this.card(b.brief,b.styleCard):null;
   // R64 auto: the same selection and purchase gate the run applies when it starts (read-only, no supplier call).
-  const pick=b.account.mode==='auto'?await this.pickAccount(null,b.seeds):null;
+  const pick=b.account.mode==='auto'?await this.pickAccount(null,b.seeds,[],b.request??'',card):null;
   const gate=pick&&!pick.account?await this.autoBuyGate(null,b.proxyId??null):null;
-  const planned=c.account?await this.planFor(c.account.id,b.seeds):pick?.account?{plan:pick.plan!,basedOn:pick.basedOn}:gate?{plan:'full' as const}:null;
+  const slot=pick?.account&&!pick.account.proxy_id?await this.freeProxy(b.proxyId??null):undefined;
+  const planned=c.account?await this.planFor(c.account.id,b.seeds,b.brief):pick?.account?{plan:pick.plan!,basedOn:pick.basedOn}:gate?{plan:'full' as const}:null;
   return {ok:!c.failures.length,failures:c.failures,
-   plan:{seeds:b.seeds,minutes:b.minutes,sessionMinutes:b.minutes+TRAIN.sessionMarginMinutes,startWithinMinutes:TRAIN.startWithinMinutes,interactions:b.interactions,
+   plan:{seeds:b.seeds,...(card?{brief:b.brief,styleCard:card}:{}),minutes:b.minutes,sessionMinutes:b.minutes+TRAIN.sessionMarginMinutes,startWithinMinutes:TRAIN.startWithinMinutes,interactions:b.interactions,
     training:planned?{plan:planned.plan,minutes:planned.plan==='short'?TRAIN.shortMinutes:b.minutes,basedOn:planned.basedOn}:null,recommend:b.recommend?{...b.recommend,minScore:RECOMMEND.minScore}:null,
     proxy:c.p?{id:c.p.id,country:c.p.country,exitIp:c.p.exit_ip??null,shareLimit:c.p.share_limit,parallel:!!c.p.parallel_sessions,accounts:c.used}:null,
     account:b.account.mode==='purchase'?{mode:'purchase',quantity:1}:b.account.mode==='auto'?{mode:'auto',
      picked:pick!.account?{id:pick!.account.id,username:maskUsername(pick!.account.username),plan:pick!.plan,kind:pick!.kind}:null,skipped:pick!.skipped,
      other:pick!.other,semantic:pick!.semantic,busySame:pick!.busySame?{username:maskUsername(pick!.busySame.account.username),runId:pick!.busySame.runId}:null,
      purchase:gate?{decision:gate.decision,reasons:gate.reasons,proxyId:gate.proxy?.id??null,quantity:gate.decision==='buy'?1:0}:null}:{mode:'existing',id:c.account!.id,username:maskUsername(c.account!.username),status:c.account!.status,loggedIn:c.account!.ever_logged_in},
-    caps:b.interactions?TRAIN.caps:{follows:0,likes:0,saves:0,notInterested:0}},
+    caps:null},
    consequences:b.recommend?[
-    b.account.mode==='auto'?this.autoText(pick!,gate)
+    b.account.mode==='auto'?this.autoText(pick!,gate,slot)
      :b.account.mode==='existing'?(c.account?.ever_logged_in?'使用指定的这一个已登录账号；不重新登录、不购买、不换号':'使用指定的这一个账号；需要先首登（同一账号每天最多提交一次密码），不购买、不换号')
      :'只为本任务购买 1 个新号（数量 1、只下一次单）；交付或登录失败即停止并报告，不补买',
     planned?.plan==='short'?`该账号已有同风格的成功训练：先短训 ${TRAIN.shortMinutes} 分钟`:`先完整训练约 ${b.minutes} 分钟（这种风格第一次）`,
+    ...(card?[`一句话模式快速训练（R102，做完即止）：同一句需求的种子池已有 ≥${TRAIN.brief.fast.poolMin} 个核验通过的博主就跳过搜索；否则用风格卡的关键词（${card.keywords.slice(0,4).join('、')}${card.keywords.length>4?'…':''}）和标签搜索，搜索页只看不互动；目标帖作者通过接口核验（最近 9 帖封面逐张判图，至少 ${TRAIN.brief.minMatching} 帖为目标、30 天内更新，不打开对方主页），通过者的相似账号优先核验，最多 ${TRAIN.brief.seedTarget} 个作为种子；按种子的真实内容修正风格卡；种子：关注、看完 2 条最短的目标帖；再回 Explore 每轮 ${TRAIN.brief.fast.loop.tiles} 格、最多 ${TRAIN.brief.fast.loop.maxRounds} 轮（一轮命中 ≥${Math.round(TRAIN.brief.fast.loop.stopRate*100)}% 即停），只看目标帖，明显不符合的点 Not interested；不测基线和 24 格（命中率只记录，不作门槛）`,
+     '核验通过的作者同时计入结果；每次训练按各关键词的实际命中重排关键词、去掉没有结果的词、补充种子文案里的标签，下一次训练（同一句话）用新的关键词']:[]),
     `训练成功后，在同一个窗口里通过 Instagram 的 ${b.recommend.via==='reels'?'Reels（GraphQL）':'Explore（explore_grid）'}接口翻页获取推荐里的博主，不过滤、不打分（只去掉重复、本号和种子）；训练不成功则不获取`,
     `终止条件：${stopText(b.recommend.target??null,b.recommend.minutes??null)}；时间从任务第一次开始获取时计时（断线、换会话都接着算）；每次请求间隔 ${API_COLLECT.gapMs[0]/1000}–${API_COLLECT.gapMs[1]/1000} 秒，限流（429）时等待后重试`,
     `时间线里记录：从什么时候开始获取、已用多少时间、已获取多少位；连续 ${API_COLLECT.idlePages} 页没有新博主、断线或出错时本次会话结束，之后自动开下一次会话（先短训 ${TRAIN.shortMinutes} 分钟）继续，直到满足终止条件`,
 
-    b.interactions?'训练中的关注/收藏/点赞按每日上限（关注≤5、收藏≤4、点赞≤3），当天人工记录里已确认的动作也计入；任一互动未确认即停止全部互动':'未授权互动：只浏览、观看、打分',
+    b.interactions?`训练中的关注/收藏/点赞/Not interested 不设数量上限（R110）；${gapText(b)}、登录后 8 分钟内不关注；${STOP_TEXT}`:'未授权互动：只浏览、观看、打分',
    ]:[
     b.account.mode==='purchase'?'只为本训练购买 1 个新号（数量 1、只下一次单）；交付或登录失败即停止并报告，不补买、不改用库存账号':'只使用指定的这一个账号；失败即停止并报告，不换号',
+    ...(b.stopAfter==='window'?['只准备账号（R113）：绑定代理、新建比特窗口（随机指纹，窗口的平台账号填好用户名、密码和 2FA，IP 查询渠道 IP2Location）后任务即结束；不首登、不训练']:[]),
     '账号绑定到指定代理，建比特环境，首登（同一账号每天最多提交一次密码），之后进行一次训练会话',
     `训练 ${b.minutes} 分钟（训练开始时计算总截止时间；会话上限 ${b.minutes+TRAIN.sessionMarginMinutes} 分钟含出口与身份核验、结束交接）`,
+    ...(b.strategy==='similar_direct'?[`相似账号直接互动（R111）：关键词搜索找种子（主页核验），种子保证访问（看目标帖并关注，R112），再沿种子的相似账号不核验、直接看帖 / 收藏 / 点赞 / 关注，最多 ${TRAIN.similarDirect.maxFollows} 个、最多 ${TRAIN.similarDirect.maxDepth} 层，剩余时间 Explore 强化`]:[]),
     '结束后窗口停在 /explore/ 供人工检查；不安排长期养号、不采集候选；该账号保持“训练保留”，直到人工释放',
-    b.interactions?'互动按现有每日上限：关注≤5、点赞≤3、收藏≤4，Not interested≤6；任一互动未确认即停止全部互动':'未授权互动：只浏览、观看与测量',
+    ...(card?[`中途断线（SSH / 连接 / 服务重启）时 ${Math.round(SESSION_DROP.retryMs/1000)} 秒后自动接着训练，用剩下的时间，已访问过的账号不再访问（每个任务最多 ${TRAIN_RESUME.max} 次，R112）`]:[]),
+    b.interactions?`互动不设数量上限（R110）：目标帖看完后收藏并点赞，种子都关注，明显不符合的都点 Not interested；${gapText(b)}；${STOP_TEXT}`:'未授权互动：只浏览、观看与测量',
    ]};
  }
  async create(body:unknown,origin:{source?:'ui'|'api';apiKeyId?:string|null;idempotencyKey?:string|null;webhookUrl?:string|null;request?:string}={}){
@@ -224,12 +282,13 @@ export class ExploreTrainingService{
   if(b.confirm!==true)throw new AppError('confirmation_required','需要明确确认（confirm:true）',400);
   const c=await this.checks(b);
   if(c.failures.length)throw new AppError('training_refused',`不能开始：${c.failures.join('；')}`,409,{failures:c.failures});
+  const card=b.brief?await this.card(b.brief,b.styleCard):null;
   const id=randomUUID();
   const request:TrainingRequest={mode:b.recommend?RECOMMEND_MODE:TRAINING_MODE,seeds:b.seeds.map(u=>`https://www.instagram.com/${u}/`),
-   training:{minutes:b.minutes,proxyId:c.p?.id??null,account:b.account,interactions:b.interactions,country:c.p?.country??'',...(b.account.mode==='auto'?{autoBuy:true,buyProxyId:b.proxyId??null}:{}),...(b.recommend?{recommend:{target:b.recommend.target??null,minScore:RECOMMEND.minScore,collectMinutes:b.recommend.collectMinutes,via:b.recommend.via,minutes:b.recommend.minutes??null}}:{})}};
+   training:{...(card?{styleCard:card}:{}),...(b.strategy?{strategy:b.strategy}:{}),...(b.stopAfter?{stopAfter:b.stopAfter}:{}),minutes:b.minutes,proxyId:c.p?.id??null,account:b.account,interactions:b.interactions,country:c.p?.country??'',...(b.account.mode==='auto'?{autoBuy:true,buyProxyId:b.proxyId??null}:{}),...(b.recommend?{recommend:{target:b.recommend.target??null,minScore:RECOMMEND.minScore,collectMinutes:b.recommend.collectMinutes,via:b.recommend.via,minutes:b.recommend.minutes??null}}:{})}};
   await this.store.query("INSERT INTO runs(id,source,api_key_id,idempotency_key,webhook_url,request,target,deadline_at,state,message) VALUES($1,$2,$3,$4,$5,$6::jsonb,$7,now()+interval '2 days','acquiring',$8)",
-   [id,origin.source??'ui',origin.apiKeyId??null,origin.idempotencyKey??null,origin.webhookUrl??null,JSON.stringify({...request,...(origin.request?{request:origin.request}:{})}),b.recommend?(b.recommend.target??0):1,b.recommend?'获取推荐：已创建':'探索训练：已创建']);
-  await this.store.event(id,'create',`创建${b.recommend?`获取推荐（${b.recommend.via==='reels'?'Reels':'Explore'} 接口，不过滤；终止条件：${stopText(b.recommend.target??null,b.recommend.minutes??null)}）`:'探索训练'}：种子 ${b.seeds.length} 个，${c.p?`代理 ${String(c.p.id).slice(0,8)}，`:''}账号${b.account.mode==='purchase'?'：只购买 1 个新号':b.account.mode==='auto'?'：自动选择（同风格已训练账号 → 无其它风格记录的干净账号 → 都没有就自动买 1 个，不需要批次，受单价与当日预算上限）':`：指定 ${maskUsername(c.account!.username)}`}${b.interactions?'（已授权互动，按每日上限）':'（只浏览）'}`,'info',{action:'explore_training_create'});
+   [id,origin.source??'ui',origin.apiKeyId??null,origin.idempotencyKey??null,origin.webhookUrl??null,JSON.stringify({...request,...(b.brief?{request:b.brief}:origin.request?{request:origin.request}:{})}),b.recommend?(b.recommend.target??0):1,b.recommend?'获取推荐：已创建':'探索训练：已创建']);
+  await this.store.event(id,'create',`创建${b.recommend?`获取推荐（${b.recommend.via==='reels'?'Reels':'Explore'} 接口，不过滤；终止条件：${stopText(b.recommend.target??null,b.recommend.minutes??null)}）`:'探索训练'}：${card?`一句话模式「${b.brief!.slice(0,80)}」→ 风格卡：${card.targetStyle}（${card.region} / ${card.language}；标准 ${card.criteria.length} 条；关键词 ${card.keywords.join('、')}${card.hashtags.length?`；标签 ${card.hashtags.map(t=>'#'+t).join(' ')}`:''}）`:`种子 ${b.seeds.length} 个`}，${c.p?`代理 ${String(c.p.id).slice(0,8)}，`:''}账号${b.account.mode==='purchase'?'：只购买 1 个新号':b.account.mode==='auto'?'：自动选择（同风格已训练账号 → 无其它风格记录的干净账号 → 都没有就自动买 1 个，不需要批次，受单价与当日预算上限）':`：指定 ${maskUsername(c.account!.username)}`}${b.interactions?'（已授权互动，不设数量上限）':'（只浏览）'}`,'info',{action:'explore_training_create'});
   await this.advance(id);
   return this.report(id);
  }
@@ -305,9 +364,13 @@ export class ExploreTrainingService{
    await this.save(r,t);
    return this.bind(r,t,mine.id);
   }
-  const pick=await this.pickAccount(r.id,(r.request as TrainingRequest).seeds,t.dropped??[]);
+  const pick=await this.pickAccount(r.id,(r.request as TrainingRequest).seeds,t.dropped??[],briefOf(r),cardOf(r));
   if(pick.account){
-   t.proxyId=pick.account.proxy_id;await this.save(r,t);// the picked account keeps its own proxy
+   if(!pick.account.proxy_id){const wait=await this.slotForPick(r,t,pick.account);if(wait)return this.retryLater(r,t,wait,60_000);}
+   else t.proxyId=pick.account.proxy_id;// the picked account keeps its own proxy
+   await this.save(r,t);
+   // R99: why an account of other seeds was taken (the AI verdict, auditable in the timeline)
+   if(pick.kind==='similar'&&pick.match)await this.store.event(r.id,'accounts',`选号：${maskUsername(pick.account.username)} 的风格被 AI 判断与本任务相同（类别：${pick.match.category||'—'}；理由：${pick.match.reason||'—'}），先完整训练`,'info',{styleMatch:pick.match});
    return this.bind(r,t,pick.account.id);
   }
   // R79: a same-style account in another task → wait for it (no purchase)
@@ -334,8 +397,11 @@ export class ExploreTrainingService{
   if(this.autoRetry(t))return this.acquireAuto(r,t);
   // R64 auto: same style → clean → (autoPurchase on) ONE purchase. After the purchase attempt only the purchase path runs.
   if(t.account.mode==='auto'&&!t.purchaseAttemptedAt){
-   const pick=await this.pickAccount(r.id,(r.request as TrainingRequest).seeds);
-   if(pick.account)return this.bind(r,t,pick.account.id);
+   const pick=await this.pickAccount(r.id,(r.request as TrainingRequest).seeds,[],briefOf(r),cardOf(r));
+   if(pick.account){
+    if(!pick.account.proxy_id&&!t.proxyId){const wait=await this.slotForPick(r,t,pick.account);if(wait){await this.transition(r,'acquiring',`获取推荐：${wait}`);return false;}await this.save(r,t);}
+    return this.bind(r,t,pick.account.id);
+   }
    const none=noAccountText(pick);
    if(pick.busySame){await this.transition(r,'acquiring',`获取推荐：${none}`);return false;}
    if(!t.autoBuy){await this.transition(r,'acquiring',`获取推荐：${none}；本任务创建于自动采购之前，不购买，等待可用账号`);return false;}
@@ -404,10 +470,15 @@ export class ExploreTrainingService{
  private async account(r:any){const id=r.account_ids?.[0];return id?this.store.account(id):null;}
  /** The latest job of this kind for the run (R61: only jobs created after an explicit resume count). */
  private async lastJob(r:any,kind:string,accountId:string){const since=(r.request as TrainingRequest).training?.resumedAt??'1970-01-01T00:00:00Z';
-  const [j]=await this.store.query('SELECT id,state,error_code,message,result FROM jobs WHERE run_id=$1 AND kind=$2 AND account_id=$3 AND created_at>=$4 ORDER BY created_at DESC LIMIT 1',[r.id,kind,accountId,since]);return j??null;}
+  const [j]=await this.store.query('SELECT id,state,error_code,message,result,payload FROM jobs WHERE run_id=$1 AND kind=$2 AND account_id=$3 AND created_at>=$4 ORDER BY created_at DESC LIMIT 1',[r.id,kind,accountId,since]);return j??null;}
  private async provision(r:any):Promise<boolean>{
   const a=await this.account(r);if(!a)return this.fail(r,'没有绑定账号');
-  if(a.bit_profile_id&&a.proxy_id){await this.transition(r,'logging_in','探索训练：首登');return true;}
+  if(a.bit_profile_id&&a.proxy_id){
+   if((r.request as TrainingRequest).training.stopAfter==='window'){
+    await this.transition(r,'completed',`账号已准备好：${maskUsername(a.username)} 已绑定代理 ${String(a.proxy_id).slice(0,8)}，比特窗口已创建；按要求不首登、不训练`);return false;
+   }
+   await this.transition(r,'logging_in','探索训练：首登');return true;
+  }
   const j=await this.lastJob(r,'provision',a.id);
   if(j&&['queued','running'].includes(j.state)){await this.transition(r,'provisioning','探索训练：创建比特环境中');return false;}
   const tp=(r.request as TrainingRequest).training;
@@ -425,6 +496,13 @@ export class ExploreTrainingService{
   if(j?.state==='done')return this.autoRetry(tp)?this.dropAccount(r,tp,a,'创建比特环境任务已完成但账号没有环境'):this.fail(r,'创建比特环境任务已完成但账号没有环境');
   await this.jobs.enqueue('provision',a.id,{runId:r.id,priority:5,payload:{country:(r.request as TrainingRequest).training.country}});
   await this.transition(r,'provisioning','探索训练：创建比特环境已排队');return false;
+ }
+ /** R98: the latest login of the account ended TODAY with a "2FA pending" reason, the password submitted, no code. */
+ private async totpPending(a:AccountRow){
+  const tz=a.timezone??'UTC',day=await this.store.day(a.id,dayIn(tz));
+  if(day.logins<1||day.totp_submits>0||day.restricted)return false;
+  const [last]=await this.store.query("SELECT state,error_code,finished_at FROM jobs WHERE account_id=$1 AND kind='login' ORDER BY created_at DESC LIMIT 1",[a.id]);
+  return !!last&&last.state==='failed'&&TOTP_PENDING_REASONS.includes(last.error_code)&&!!last.finished_at&&dayIn(tz,new Date(last.finished_at))===dayIn(tz);
  }
  private async login(r:any):Promise<boolean>{
   const a=await this.account(r);if(!a)return this.fail(r,'没有绑定账号');
@@ -446,6 +524,15 @@ export class ExploreTrainingService{
     await this.store.event(r.id,'login',`首登遇到 ${j.error_code}（未提交密码，未到 Instagram），${Math.round(AUTO.loginRetryMs/60_000)} 分钟后重试（第 ${n}/${AUTO.loginRetries} 次）`,'warn',{retry:n,code:j.error_code});
     await this.transition(r,'logging_in',`获取推荐：首登遇到 ${j.error_code}，稍后自动重试（第 ${n}/${AUTO.loginRetries} 次）`);return false;
    }
+   // R98: a first login that stopped on a kept 2FA page is continued there ONCE in this run (no password again)
+   if(TOTP_PENDING_REASONS.includes(j.error_code)&&!j.payload?.totpResume&&await this.totpPending(a)){
+    const [{m}]=await this.store.query("SELECT count(*)::int AS m FROM jobs WHERE run_id=$1 AND account_id=$2 AND kind='login' AND (payload->>'totpResume')::boolean IS TRUE",[r.id,a.id]);
+    if(m===0){
+     await this.jobs.enqueue('login',a.id,{runId:r.id,priority:5,at:new Date(Date.now()+AUTO.loginRetryMs),payload:{totpResume:true}});
+     await this.store.event(r.id,'login',`首登停在 2FA 页面（${j.error_code}），${Math.round(AUTO.loginRetryMs/60_000)} 分钟后接着这个页面继续一次（不重输密码）`,'warn',{code:j.error_code});
+     await this.transition(r,'logging_in','获取推荐：首登停在 2FA 页面，稍后接着继续');return false;
+    }
+   }
    return this.dropAccount(r,tl,a,`首登未成功：${j.error_code??j.state}`);
   }
   if(j)return this.fail(r,`首登未成功（${j.error_code??j.state}：${String(j.message??'').slice(0,160)}）；不换号、不补买`);
@@ -454,6 +541,13 @@ export class ExploreTrainingService{
   // R65: except the one open_retry resume — the original first login, which never reached Instagram, is queued once more.
   const tr=(r.request as TrainingRequest).training;
   if(tr.resumedAt&&tr.resumeMode!=='open_retry'&&tr.resumeMode!=='control_retry')return this.fail(r,'续跑后没有“继续原 2FA”登录任务；不排普通登录、不重输密码');
+  // R98: the account's last login ended today on a kept 2FA page (password submitted, no code) → continue that page
+  // (no password again); if that page is gone the continuation stops (totp_context_lost) and the next first login is a plain one.
+  if(!a.ever_logged_in&&await this.totpPending(a)){
+   await this.jobs.enqueue('login',a.id,{runId:r.id,priority:5,payload:{totpResume:true}});
+   await this.store.event(r.id,'login',`${maskUsername(a.username)}：今天的 2FA 页面还保留着，首登直接接着这个页面（不重输密码）`);
+   await this.transition(r,'logging_in','探索训练：首登（继续原 2FA）已排队');return false;
+  }
   await this.jobs.enqueue('login',a.id,{runId:r.id,priority:5});
   await this.transition(r,'logging_in','探索训练：首登已排队');return false;
  }
@@ -475,6 +569,7 @@ export class ExploreTrainingService{
    const now=await this.store.account(a.id);
    if(!['retired','credential_rejected'].includes(now.status))return this.nextSession(r,t,a,`上次会话${j.error_code==='session_deadline'?'时间到':['ssh_unavailable','bit_unreachable'].includes(j.error_code)?`没连上宿主（${j.error_code}）`:`中途断线（${j.error_code}）`}，${Math.round(SESSION_DROP.retryMs/1000)} 秒后自动接着跑`,new Date(Date.now()+SESSION_DROP.retryMs));
   }
+  if(!t.recommend&&t.styleCard&&j.state==='failed'&&TRAIN_RESUME.errors.includes(j.error_code)){const again=await this.resumeTraining(r,t,a,j,rep?.report);if(again!==null)return again;}
   if(this.autoRetry(t)&&(j.state==='failed'||(j.state==='done'&&j.result?.skipped))){
    // R77: a banned / dead account → the next account; a session that never started (infrastructure, start window) → once more.
    const now=await this.store.account(a.id);
@@ -502,10 +597,14 @@ export class ExploreTrainingService{
   * R64: full or short training for this account and these seeds. Short only when the account has a SUCCESSFUL training
   * (failed / cancelled / login-only / manual evidence never count) whose seeds are compatible; its style is reused.
   */
- async planFor(accountId:string,seeds:string[]):Promise<{plan:'full'|'short';style?:any;basedOn?:{trainingId:string;at:string;seeds:string[]}}>{
-  const rows=await this.store.query("SELECT id,seeds,style,finished_at FROM account_trainings WHERE account_id=$1 AND success AND kind IN ('full','short') AND style IS NOT NULL ORDER BY created_at DESC LIMIT 20",[accountId]);
+ // R94 (real 2026-10-23, run 0adec97c): only a training with a real style object plans a short session — a seed-only success
+ // (style stored as the JSON value null) once planned 3 short sessions that could not start ("短训缺少已成功训练的风格画像").
+ // R101: a one-sentence run (brief) is compatible only with a successful training of the SAME sentence (normalised) — never
+ // with a seed training; a seed run never with a one-sentence training.
+ async planFor(accountId:string,seeds:string[],brief:string|null=null):Promise<{plan:'full'|'short';style?:any;basedOn?:{trainingId:string;at:string;seeds:string[]}}>{
+  const rows=await this.store.query("SELECT id,seeds,style,finished_at FROM account_trainings WHERE account_id=$1 AND success AND kind IN ('full','short') AND jsonb_typeof(style)='object' ORDER BY created_at DESC LIMIT 20",[accountId]);
   const want=seeds.map(usernameOf);
-  const hit=rows.find((x:any)=>compatibleSeeds((x.seeds as string[]).map(usernameOf),want));
+  const hit=rows.find((x:any)=>brief?typeof x.style?.brief==='string'&&x.style.brief===normalizeBrief(brief):typeof x.style?.brief!=='string'&&compatibleSeeds((x.seeds as string[]).map(usernameOf),want));
   return hit?{plan:'short',style:hit.style,basedOn:{trainingId:hit.id,at:new Date(hit.finished_at).toISOString(),seeds:hit.seeds}}:{plan:'full'};
  }
  /**
@@ -515,10 +614,18 @@ export class ExploreTrainingService{
   * the seed but no codes). Otherwise the request's first seed supporting at least half of the stored style's criteria
   * (else its first seed); the session then verifies one of its posts itself (profile read + core judgement).
   */
- async reinforceFor(accountId:string,seeds:string[],style:any):Promise<{seed:string;codes:string[];source:string}|null>{
-  const want=seeds.map(usernameOf);if(!want.length)return null;
-  const rows=await this.store.query("SELECT t.id,t.seeds,t.actions,tr.report->'seedInjection' AS injected FROM account_trainings t LEFT JOIN training_reports tr ON tr.job_id=t.job_id WHERE t.account_id=$1 AND t.success AND t.kind IN ('full','short') AND t.style IS NOT NULL ORDER BY t.created_at DESC LIMIT 20",[accountId]);
+ // R101: for a one-sentence run the seed comes from the trainings of the same sentence (the accounts its search accepted
+ // and whose target posts were really viewed); none → null (the short session then searches the best keyword instead).
+ async reinforceFor(accountId:string,seeds:string[],style:any,brief:string|null=null):Promise<{seed:string;codes:string[];source:string}|null>{
+  const want=seeds.map(usernameOf);if(!want.length&&!brief)return null;
+  const rows=await this.store.query("SELECT t.id,t.seeds,t.style,t.actions,tr.report->'seedInjection' AS injected FROM account_trainings t LEFT JOIN training_reports tr ON tr.job_id=t.job_id WHERE t.account_id=$1 AND t.success AND t.kind IN ('full','short') AND jsonb_typeof(t.style)='object' ORDER BY t.created_at DESC LIMIT 20",[accountId]);
   for(const x of rows){
+   if(brief){
+    if(x.style?.brief!==normalizeBrief(brief))continue;
+    const v=(Array.isArray(x.actions?.visitedSeeds)?x.actions.visitedSeeds:[]).find((s:any)=>typeof s?.username==='string'&&s.username);
+    if(v){const codes=Array.isArray(v.codes)?v.codes.filter((c:unknown):c is string=>typeof c==='string'&&/^[A-Za-z0-9_-]{5,40}$/.test(c)):[];return {seed:usernameOf(v.username),codes,source:codes.length?`history_post:${x.id}`:`history_seed:${x.id}`};}
+    continue;
+   }
    if(!compatibleSeeds((x.seeds as string[]).map(usernameOf),want))continue;
    const recorded=Array.isArray(x.actions?.visitedSeeds)?x.actions.visitedSeeds:[];
    const injected=Array.isArray(x.injected)?x.injected.filter((s:any)=>s?.status==='visited'&&Number(s.posts)>0):[];
@@ -531,6 +638,7 @@ export class ExploreTrainingService{
   }
   const support:{supportingSeeds?:string[]}[]=Array.isArray(style?.criteriaSupport)?style.criteriaSupport:[];
   const strong=want.find(u=>support.length>0&&support.filter(c=>(c.supportingSeeds??[]).map(usernameOf).includes(u)).length>=Math.ceil(support.length/2));
+  if(!want.length)return null;
   return {seed:strong??want[0],codes:[],source:'request_seed'};
  }
  /**
@@ -546,16 +654,19 @@ export class ExploreTrainingService{
   * ran a session (an Instagram page was reached: job done or a stage recorded) whose seeds are not compatible; a run it
   * was only listed in (e.g. stopped at the window open) gives no style. clean = neither.
   */
- private async styleOf(accountId:string,runId:string|null,want:string[]){
-  const planned=await this.planFor(accountId,want);
+ // R101 (brief = a one-sentence run): the same sentence trained successfully → same; any other style record (a seed
+ // history, or a training of another sentence, even one whose search accepted no seed) → other (compared by the AI).
+ private async styleOf(accountId:string,runId:string|null,want:string[],brief:string|null=null){
+  const planned=await this.planFor(accountId,want,brief);
   const trained=(await this.store.query('SELECT seeds,style,success,kind,actions FROM account_trainings WHERE account_id=$1 ORDER BY created_at DESC',[accountId])).filter((x:any)=>trainingGivesStyle(x));// R85
-  const trainedStyle=(trained.find((x:any)=>x.success&&x.style&&x.kind!=='manual_evidence')?.style??null) as {targetStyle:string;criteria?:unknown}|null;
+  const trainedStyle=(trained.find((x:any)=>x.success&&x.style&&x.kind!=='manual_evidence')?.style??trained.find((x:any)=>x.style&&typeof x.style?.brief==='string')?.style??null) as {targetStyle:string;criteria?:unknown}|null;
   if(planned.plan==='short')return {kind:'same' as const,planned,trainedStyle,history:[] as string[]};
   const runs=await this.store.query(`SELECT request->'seeds' AS seeds,request->>'mode' AS mode FROM runs WHERE account_ids ? $1::text AND id IS DISTINCT FROM $2::uuid
    AND ${styleRunSql('runs','$1::uuid')} ORDER BY created_at DESC`,[accountId,runId]);// R85: only real contact with the seeds' content
   const sets=[...trained,...runs].map((x:any)=>seedNames(x.seeds)).filter(x=>x.length>0);
-  const history=sets.find(x=>!compatibleSeeds(x,want))??[];
-  return {kind:history.length?'other' as const:'clean' as const,planned,trainedStyle,history};
+  const history=brief?sets[0]??[]:sets.find(x=>!compatibleSeeds(x,want))??[];
+  const otherSentence=trained.some((x:any)=>typeof x.style?.brief==='string'&&(!brief||x.style.brief!==normalizeBrief(brief)));
+  return {kind:history.length||otherSentence?'other' as const:'clean' as const,planned,trainedStyle,history};
  }
  /** R79: AI style comparisons per (seeds, account, account style) — reused across ticks; a failure is retried after 10 min. */
  private styleCache=new Map<string,{at:number;v:StyleMatchVerdict|null}>();
@@ -566,19 +677,20 @@ export class ExploreTrainingService{
   return out;
  }
  /** R79: one AI call compares the requested seeds with the style of every account whose seeds differ. */
- private async semantic(runId:string|null,want:string[],cands:{a:AccountRow;st:Awaited<ReturnType<ExploreTrainingService['styleOf']>>}[]){
+ private async semantic(runId:string|null,want:string[],cands:{a:AccountRow;st:Awaited<ReturnType<ExploreTrainingService['styleOf']>>}[],brief='',card:StyleCard|null=null){
   const map=new Map<string,StyleMatchVerdict>();
   if(!cands.length)return {map,state:'none' as const};
   if(!this.ai)return {map,state:'unavailable' as const};
-  const key=(c:typeof cands[number])=>[...want].sort().join(',')+'|'+c.a.id+'|'+(c.st.trainedStyle?.targetStyle??c.st.history.join(','));
+  brief=brief.trim().slice(0,1000);
+  const key=(c:typeof cands[number])=>[...want].sort().join(',')+'|'+c.a.id+'|'+(c.st.trainedStyle?.targetStyle??c.st.history.join(','))+'|'+brief;
   const now=Date.now(),fresh=(e?:{at:number;v:StyleMatchVerdict|null})=>!!e&&(e.v?now-e.at<12*3600_000:now-e.at<10*60_000);
   const pending=cands.filter(c=>!fresh(this.styleCache.get(key(c))));
   if(pending.length){
    try{
     const ev=await this.seedEvidence([...want,...pending.flatMap(c=>c.st.history)]);
     const client=await this.ai.client({runId,accountId:null});
-    const verdicts=await new ExploreStyleMatch(client).compare({requested:want.map(u=>({username:u,...(ev.has(u)?{analysis:ev.get(u)}:{})})),
-     accounts:pending.map(c=>({id:c.a.id,trainedStyle:c.st.trainedStyle?{targetStyle:c.st.trainedStyle.targetStyle,criteria:(c.st.trainedStyle as any).criteria}:null,historySeeds:c.st.trainedStyle?[]:c.st.history.map(u=>({username:u,...(ev.has(u)?{analysis:ev.get(u)}:{})}))}))});
+    const verdicts=await new ExploreStyleMatch(client).compare({...(brief?{brief}:{}),requested:want.map(u=>({username:u,...(ev.has(u)?{analysis:ev.get(u)}:{})})),
+     accounts:pending.map(c=>({id:c.a.id,trainedStyle:c.st.trainedStyle?{targetStyle:c.st.trainedStyle.targetStyle,criteria:(c.st.trainedStyle as any).criteria,region:(c.st.trainedStyle as any).region,language:(c.st.trainedStyle as any).language}:null,historySeeds:c.st.trainedStyle?[]:c.st.history.map(u=>({username:u,...(ev.has(u)?{analysis:ev.get(u)}:{})}))}))});
     for(const c of pending)this.styleCache.set(key(c),{at:now,v:verdicts.find(v=>v.id===c.a.id)??null});
    }catch(e){
     log.warn('style_match_failed',{error:errorMessage(e)});
@@ -587,6 +699,20 @@ export class ExploreTrainingService{
   }
   let answered=0;
   for(const c of cands){const v=this.styleCache.get(key(c))?.v;if(v){answered++;map.set(c.a.id,v);}}
+  // R95: different countries / regions are never the same style, whatever the AI said (regions from the stored analyses)
+  const ev=await this.seedEvidence([...want,...cands.flatMap(c=>c.st.history)]);
+  // R99 (real 2026-10-23, run a7cad372: five Korean pet creators without any stored analysis and no brief given to the AI
+  // were taken as "the same" as a US beauty account): without real evidence of the requested seeds AND without a brief,
+  // a "same" is a guess from usernames → unsure (the account is kept out).
+  if(!brief&&!want.some(u=>ev.has(u)))for(const [id,v] of map)if(v.verdict==='same')map.set(id,{...v,verdict:'unsure',reason:`种子没有主页画像、也没有需求描述，不凭用户名判断（AI 原判 same：${v.reason}）`.slice(0,240)});
+  const regionOf=(u:string)=>(ev.get(u) as {region?:string}|undefined)?.region;
+  // R101: the one-sentence run's country comes from its style card
+  const wantRegions=card?[card.region]:want.map(regionOf);
+  for(const c of cands){
+   const accRegions=c.st.trainedStyle?[(c.st.trainedStyle as any).region]:c.st.history.map(regionOf);
+   const rc=regionsConflict(wantRegions,accRegions);
+   if(rc.conflict&&map.get(c.a.id)?.verdict!=='different')map.set(c.a.id,{id:c.a.id,verdict:'different',category:map.get(c.a.id)?.category??'',reason:`国家地区不同（本任务 ${rc.a.join('、')}；账号 ${rc.b.join('、')}）`});
+  }
   return {map,state:answered?'ai' as const:'unavailable' as const};
  }
  /** R64: an idle, logged-in account with a complete environment, not used by another unfinished run: the same style
@@ -598,8 +724,12 @@ export class ExploreTrainingService{
   * open) is usable too — its first login happens in the new run — unless a password or code was already submitted for it
   * today. `exclude`: accounts that already failed in this run.
   */
- private async pickAccount(runId:string|null,seedLinks:string[],exclude:string[]=[]){
-  const pool=(await this.store.accounts("status IN ('provisioned','logging_in','warming','ready') AND proxy_id IS NOT NULL AND timezone IS NOT NULL AND (NOT ever_logged_in OR (bit_profile_id IS NOT NULL AND host_id IS NOT NULL))"))
+ private async pickAccount(runId:string|null,seedLinks:string[],exclude:string[]=[],brief='',card:StyleCard|null=null){
+  // R106: a stock account that never logged in is a candidate without a proxy or a window too (an admin reset leaves it
+  // 'new', unbound): once picked it is bound to a free proxy slot and gets a new window — never a reason to buy.
+  const pool=(await this.store.accounts(`status IN ('new','provisioned','logging_in','warming','ready') AND (
+   (proxy_id IS NOT NULL AND timezone IS NOT NULL AND (NOT ever_logged_in OR (bit_profile_id IS NOT NULL AND host_id IS NOT NULL)))
+   OR (proxy_id IS NULL AND NOT ever_logged_in AND session_saved_at IS NULL))`))
    .filter(a=>!exclude.includes(a.id));
   const seeds=seedLinks.map(usernameOf);
   const skipped={otherStyle:0,unavailable:0};
@@ -608,24 +738,27 @@ export class ExploreTrainingService{
    const [other]=await this.store.query('SELECT id FROM runs WHERE id IS DISTINCT FROM $1::uuid AND state <> ALL($2) AND account_ids ? $3 ORDER BY created_at DESC LIMIT 1',[runId,FINAL,a.id]);if(other)return {runId:other.id};
    if(a.login_hold){const prev=/^explore_training:([0-9a-f-]{36})$/.exec(a.login_hold)?.[1];const [pr]=prev?await this.store.query('SELECT state FROM runs WHERE id=$1',[prev]):[];if(!prev||(pr&&!FINAL.includes(pr.state)))return {runId:prev&&prev!==runId?prev:null};}
    if(await this.jobs.active(a.id))return {runId:null};
+   // R106: delivered to another unfinished run's order, not yet bound by it (that run takes it first)
+   if(a.order_id){const [o]=await this.store.query('SELECT r.id FROM purchase_orders o JOIN runs r ON r.id=o.run_id WHERE o.id=$1 AND r.id IS DISTINCT FROM $2::uuid AND r.state <> ALL($3)',[a.order_id,runId,FINAL]);if(o)return {runId:o.id};}
    return null;
   };
   const rows:{a:AccountRow;st:Awaited<ReturnType<ExploreTrainingService['styleOf']>>;task:{runId:string|null}|null;today:boolean}[]=[];
   for(const a of pool){
    if(a.cooldown_until&&Date.parse(a.cooldown_until)>Date.now()){skipped.unavailable++;continue;}
    const task=await taskOf(a);
-   let today=true;// a not-logged-in account with a password or code submitted today cannot log in again today
-   if(!a.ever_logged_in){const d=await this.store.day(a.id,dayIn(a.timezone!));if(d.logins>0||d.totp_submits>0)today=false;}
-   rows.push({a,st:await this.styleOf(a.id,runId,seeds),task,today});
+   // R98 (user decision 2026-10-23: "把这个今天不能登录的冷却去掉"): a not-logged-in account whose password or code was
+   // already submitted today is usable again (its kept 2FA page is continued first, see login())
+   const today=true;
+   rows.push({a,st:await this.styleOf(a.id,runId,seeds,card?brief:null),task,today});
   }
   // R79: seeds that differ by name are compared by content (one AI call for all such accounts, cached).
-  const sem=await this.semantic(runId,seeds,rows.filter(r=>r.st.kind==='other'));
+  const sem=await this.semantic(runId,seeds,rows.filter(r=>r.st.kind==='other'),brief,card);
   const kindOf=(r:typeof rows[number])=>r.st.kind==='other'&&sem.map.get(r.a.id)?.verdict==='same'?'similar' as const:r.st.kind;
   const ok:{a:AccountRow;rank:number;kind:'same'|'similar'|'clean';planned:Awaited<ReturnType<ExploreTrainingService['planFor']>>}[]=[];
   const other:{username:string;label:string}[]=[];let busySame:{account:AccountRow;runId:string|null;kind:'same'|'similar'}|null=null;
   for(const r of rows){
    const k=kindOf(r);
-   if(k==='other'){skipped.otherStyle++;other.push({username:maskUsername(r.a.username),label:sem.map.get(r.a.id)?.verdict==='different'?'内容不同':sem.map.get(r.a.id)?.verdict==='unsure'?'AI 不确定':'种子不同'});continue;}
+   if(k==='other'){skipped.otherStyle++;other.push({username:maskUsername(r.a.username),label:sem.map.get(r.a.id)?.verdict==='different'?(sem.map.get(r.a.id)!.reason.startsWith('国家地区不同')?'国家地区不同':'内容不同'):sem.map.get(r.a.id)?.verdict==='unsure'?'AI 不确定':'种子不同'});continue;}
    if(r.task||!r.today){skipped.unavailable++;if(r.task&&k!=='clean'&&(!busySame||(k==='same'&&busySame.kind!=='same')))busySame={account:r.a,runId:r.task.runId,kind:k};continue;}
    // a content match trains fully (its stored style belongs to other seeds); only a compatible training reuses its style
    ok.push({a:r.a,kind:k,planned:k==='same'?r.st.planned:{plan:'full'},rank:k==='same'?0:k==='similar'?1:!r.a.ever_logged_in?4:r.a.status==='ready'?2:3});
@@ -633,7 +766,7 @@ export class ExploreTrainingService{
   const best=ok.sort((x,y)=>x.rank-y.rank)[0];
   // a same-style account is preferred even when busy: wait for it rather than take a clean one or buy
   const wait=!best||best.kind==='clean'?busySame:null;
-  return {account:wait?null:best?.a??null,kind:wait?null:best?.kind??null,plan:wait?null:best?.planned.plan??null,basedOn:wait?undefined:best?.planned.basedOn,skipped,other,busySame:wait,semantic:sem.state};
+  return {match:best&&!wait?sem.map.get(best.a.id)??null:null,account:wait?null:best?.a??null,kind:wait?null:best?.kind??null,plan:wait?null:best?.planned.plan??null,basedOn:wait?undefined:best?.planned.basedOn,skipped,other,busySame:wait,semantic:sem.state};
  }
  /**
   * R64 (user decision 2026-10-21: automatic purchases need no per-order approval): may this auto run buy ONE account
@@ -669,7 +802,20 @@ export class ExploreTrainingService{
    AND (SELECT count(*) FROM accounts x WHERE x.proxy_id=proxies.id AND x.status NOT IN ('retired','credential_rejected'))<coalesce(share_limit,1) ORDER BY parallel_sessions DESC,share_limit DESC,created_at LIMIT 1`,proxyId?[today,proxyId]:[today]);
   return p??null;
  }
- private autoText(pick:Awaited<ReturnType<ExploreTrainingService['pickAccount']>>,gate:Awaited<ReturnType<ExploreTrainingService['autoBuyGate']>>|null){
+ /**
+  * R106: a picked stock account that has no proxy (never bound, or reset by an admin) is given a free proxy slot now (set
+  * on t; bind() binds it and provision() makes a new window). No slot → why, and the run waits for one: never a purchase.
+  */
+ private async slotForPick(r:any,t:TrainingRequest['training'],a:AccountRow):Promise<string|null>{
+  const p=await this.freeProxy(t.buyProxyId??null);
+  if(!p){const ip=this.ipSupplier&&!t.buyProxyId?await this.ipSupplier.ensureCapacity(r.id):null;
+   return `库存账号 ${maskUsername(a.username)} 未绑定代理，暂时没有可绑定的代理空位（${ip?ip.message:t.buyProxyId?'指定代理不可绑定':'请在「代理」页添加代理'}）；等待空位，不买新号`;}
+  t.proxyId=p.id;t.country=p.country??'';
+  await this.store.event(r.id,'accounts',`选号：库存账号 ${maskUsername(a.username)} 未初始化（没有代理和环境），绑定空闲代理 ${String(p.id).slice(0,8)} 后新建比特环境，再首登；不买新号`,'info',{accountId:a.id,proxyId:p.id});
+  return null;
+ }
+ private autoText(pick:Awaited<ReturnType<ExploreTrainingService['pickAccount']>>,gate:Awaited<ReturnType<ExploreTrainingService['autoBuyGate']>>|null,slot?:Record<string,any>|null){
+  if(pick.account&&!pick.account.proxy_id)return `按当前状态将使用库存账号 ${maskUsername(pick.account.username)}（未初始化：没有代理和环境）：${slot?`绑定空闲代理 ${String(slot.id).slice(0,8)}，新建比特环境，先首登再完整训练`:'暂时没有可绑定的代理空位，任务会等待空位'}；不购买`;
   if(pick.account)return `按当前状态将使用 ${maskUsername(pick.account.username)}：${pick.kind==='same'?'已有同风格成功训练（先短训）':pick.kind==='similar'?'AI 判断风格内容相同（种子不同，先完整训练）':pick.account.ever_logged_in?'没有其它风格记录的干净已登录账号':'没有其它风格记录、尚未登录的账号（先首登，再完整训练）'}；不购买`;
   const none=noAccountText(pick);
   if(pick.busySame)return `当前${none}；任务会等待`;
@@ -678,25 +824,67 @@ export class ExploreTrainingService{
   if(gate.decision==='stop')return gate.capReached?`当前${none}，且本任务的采购次数已用完：${gate.reasons.join('；')}；不再下单`:`当前${none}，暂时买不到：${gate.reasons.join('；')}；创建后会等待并每 5 分钟自动重试，不会因此失败`;
   return `当前${none}：按自动采购设置购买 1 个新号（只下一次单、数量 1），不需要采购批次，受单价、单笔与当日预算上限限制；绑定代理 ${String(gate.proxy.id).slice(0,8)}；买不到会等待重试，首登失败会换号或再买（每个任务最多 ${AUTO.maxOrdersPerRun} 单），订单结果不确定时先核对、不重复下单`;
  }
+ /**
+  * R112: the dropped session `j` of a training-only run is continued (null = not possible: the caller fails the run). A
+  * session that dropped before its training began is started again in full; else the next one keeps its report, start
+  * and deadline (resume payload) and gets what is left of the minutes.
+  */
+ private async resumeTraining(r:any,t:TrainingRequest['training'],a:AccountRow,j:any,report:any):Promise<boolean|null>{
+  const now=await this.store.account(a.id);
+  if(!['warming','ready'].includes(now.status))return null;
+  const [{n}]=await this.store.query("SELECT count(*)::int AS n FROM jobs WHERE run_id=$1 AND kind='explore_train' AND (payload ? 'resume' OR payload ? 'restartOf')",[r.id]);
+  if(n>=TRAIN_RESUME.max){await this.store.event(r.id,'explore_train',`训练会话又断开（${j.error_code}），本任务已自动续训 ${n} 次（上限 ${TRAIN_RESUME.max}），不再续训`,'warn',{code:j.error_code});return null;}
+  const at=new Date(Date.now()+SESSION_DROP.retryMs);
+  const began=typeof report?.startedAt==='string'&&typeof report?.deadlineAt==='string';
+  if(!began){
+   await this.store.event(r.id,'explore_train',`训练会话没开始就断开（${j.error_code}），${Math.round(SESSION_DROP.retryMs/1000)} 秒后重新开始（第 ${n+1}/${TRAIN_RESUME.max} 次）`,'warn',{code:j.error_code,restartOf:j.id});
+   return this.enqueueSession(r,t,a,n+2,{at,restartOf:j.id});
+  }
+  const left=Date.parse(report.deadlineAt)-at.getTime();
+  if(left<TRAIN_RESUME.minLeftMs){await this.store.event(r.id,'explore_train',`训练会话断开（${j.error_code}），只剩 ${Math.max(0,Math.round(left/60_000))} 分钟，不再续训`,'warn',{code:j.error_code});return null;}
+  await this.store.event(r.id,'explore_train',`训练会话中途断开（${j.error_code}），${Math.round(SESSION_DROP.retryMs/1000)} 秒后接着训练（第 ${n+1}/${TRAIN_RESUME.max} 次）：用剩下的 ${Math.ceil(left/60_000)} 分钟，已访问过的账号不再访问`,'warn',{code:j.error_code,resume:j.id});
+  return this.enqueueSession(r,t,a,n+2,{at,resume:{jobId:j.id,minutes:Math.ceil(left/60_000)}});
+ }
  /** One explore_train session: full or short training (decided now), then — for a recommend run — the collection. */
- private async enqueueSession(r:any,t:TrainingRequest['training'],a:AccountRow,n:number,opts:{at?:Date}={}):Promise<boolean>{
+ private async enqueueSession(r:any,t:TrainingRequest['training'],a:AccountRow,n:number,opts:{at?:Date;resume?:{jobId:string;minutes:number};restartOf?:string}={}):Promise<boolean>{
   const seeds=(r.request as TrainingRequest).seeds.map(usernameOf);
+  const card=t.styleCard??null,brief=card?briefOf(r)||card.brief:null;
   // R87: an API run whose account already trained successfully in THIS run skips the training on its later sessions.
   const [trainedHere]=t.recommend?.via?await this.store.query("SELECT 1 FROM account_trainings WHERE account_id=$1 AND run_id=$2 AND success AND kind IN ('full','short') LIMIT 1",[a.id,r.id]):[];
-  const planned=t.recommend?await this.planFor(a.id,seeds):{plan:'full' as const};
-  const minutes=trainedHere?0:planned.plan==='short'?TRAIN.shortMinutes:t.minutes;
+  const planned=t.recommend?await this.planFor(a.id,seeds,brief):{plan:'full' as const};
+  const minutes=trainedHere?0:opts.resume?opts.resume.minutes:planned.plan==='short'?TRAIN.shortMinutes:t.minutes;
   // R72: a short session first reinforces one seed post from the compatible successful history, then native Explore.
-  const reinforce=planned.plan==='short'?await this.reinforceFor(a.id,seeds,planned.style):null;
+  const reinforce=planned.plan==='short'?await this.reinforceFor(a.id,seeds,planned.style,brief):null;
+  // R101: a full one-sentence training starts from the newest refined keyword pool of this sentence (any account), else the card.
+  const [refined]=card&&planned.plan==='full'?await this.store.query("SELECT style FROM account_trainings WHERE success AND kind IN ('full','short') AND jsonb_typeof(style)='object' AND style->>'brief'=$1 ORDER BY created_at DESC LIMIT 1",[normalizeBrief(brief!)]):[];
+  // R102: ... and from its refined criteria (the card corrected by the authors a training accepted), when there are any.
+  const briefStyle=card?(planned.plan==='short'?planned.style:{...cardStyle(card),...(refined?.style?{keywords:refined.style.keywords,hashtags:refined.style.hashtags,
+   ...(Array.isArray(refined.style.criteria)&&refined.style.criteria.length>=2?{criteria:refined.style.criteria}:{})}:{})}):null;
+  // R102 fast plan: the authors trainings of this sentence accepted (any account, last TRAIN.brief.fast.poolDays days, newest first).
+  const seedPool=card&&planned.plan==='full'?await this.seedPoolFor(brief!,a.username):[];
   await this.store.query('UPDATE accounts SET login_hold=$2 WHERE id=$1',[a.id,this.hold(r.id)]);
   const notAfter=new Date((opts.at?.getTime()??Date.now())+TRAIN.startWithinMinutes*60_000).toISOString();
-  const jobId=await this.jobs.enqueue('explore_train',a.id,{runId:r.id,priority:5,...(opts.at?{at:opts.at}:{}),payload:{seeds,minutes,interactions:t.interactions,notAfter,plan:planned.plan,...(trainedHere?{skipTraining:true}:{}),
-   ...(planned.plan==='short'?{style:planned.style,...(reinforce?{reinforce}:{})}:{}),
-   ...(t.recommend?{finalMeasurements:planned.plan==='full'?1:0,recommend:{target:t.recommend.target,minScore:t.recommend.minScore,collectMinutes:RECOMMEND.sessionCollectMinutes,...(t.recommend.via?{via:t.recommend.via,minutes:t.recommend.minutes??null}:{})}}:{})}});
+  const jobId=await this.jobs.enqueue('explore_train',a.id,{runId:r.id,priority:5,...(opts.at?{at:opts.at}:{}),payload:{seeds,minutes,interactions:t.interactions,notAfter,plan:planned.plan,...(trainedHere?{skipTraining:true}:{}),...(opts.resume?{resume:{jobId:opts.resume.jobId}}:{}),...(opts.restartOf?{restartOf:opts.restartOf}:{}),
+   ...(planned.plan==='short'?{style:planned.style,...(reinforce?{reinforce}:{})}:{}),...(card?{brief,style:briefStyle,...(planned.plan==='full'?{fast:true,seedPool,...(t.strategy==='similar_direct'?{similarDirect:true}:{})}:{})}:{}),
+   ...(t.recommend?{finalMeasurements:planned.plan==='full'&&!card?1:0,recommend:{target:t.recommend.target,minScore:t.recommend.minScore,collectMinutes:RECOMMEND.sessionCollectMinutes,...(t.recommend.via?{via:t.recommend.via,minutes:t.recommend.minutes??null}:{})}}:{})}});
   if(!jobId){await this.transition(r,'warming','等待账号当前任务结束');return false;}
   await this.store.query("INSERT INTO training_reports(job_id,run_id,account_id,state,report) VALUES($1,$2,$3,'queued','{}'::jsonb) ON CONFLICT DO NOTHING",[jobId,r.id,a.id]);
-  await this.store.event(r.id,'explore_train',`第 ${n} 次获取：${trainedHere?'本任务已训练成功，跳过训练，直接接着获取':planned.plan==='short'?`短训 ${minutes} 分钟（已有同风格成功训练；先看种子 @${reinforce?.seed??'—'} 的一条目标帖${reinforce?.codes.length?'（历史记录的原帖）':''}，再看 Explore）`:`完整训练约 ${minutes} 分钟`}${t.recommend?'，随后一直采集到收满目标':''}`,'info',{jobId,plan:planned.plan,basedOn:planned.basedOn??null,reinforce,session:n});
+  await this.store.event(r.id,'explore_train',`${opts.resume?`断线续训（接着会话 ${opts.resume.jobId.slice(0,8)}，剩 ${minutes} 分钟）：`:''}第 ${n} 次获取：${trainedHere?'本任务已训练成功，跳过训练，直接接着获取':planned.plan==='short'?`短训 ${minutes} 分钟（已有同风格成功训练；${reinforce?`先看种子 @${reinforce.seed} 的一条目标帖${reinforce.codes.length?'（历史记录的原帖）':''}`:card?`先搜关键词「${briefStyle?.keywords?.[0]??'—'}」看一条目标帖`:'先看种子 @— 的一条目标帖'}，再看 Explore）`:card&&t.strategy==='similar_direct'?`相似账号直接互动训练（最长 ${minutes} 分钟：关键词搜索找种子（主页核验）→ 种子目标帖 → 种子的相似账号不核验、直接看帖 / 收藏 / 点赞 / 关注（最多 ${TRAIN.similarDirect.maxFollows} 个，关注间隔 ${TRAIN.similarDirect.gapMs[0]/1000}–${TRAIN.similarDirect.gapMs[1]/1000} 秒，最多 ${TRAIN.similarDirect.maxDepth} 层）→ Explore 强化；关键词 ${(briefStyle?.keywords??[]).slice(0,6).join('、')}）`:card?`快速训练（最长 ${minutes} 分钟，做完即止；一句话模式：${seedPool.length>=TRAIN.brief.fast.poolMin?`种子池已有 ${seedPool.length} 个核验通过的博主，跳过搜索`:`${seedPool.length?`种子池 ${seedPool.length} 个 + `:''}关键词搜索与相似账号 → 接口核验作者`} → 种子目标帖 → Explore 最多 ${TRAIN.brief.fast.loop.maxRounds} 轮；关键词 ${(briefStyle?.keywords??[]).slice(0,6).join('、')}${refined?'，来自上次训练的命中排序':''}）`:`完整训练约 ${minutes} 分钟`}${t.recommend?'，随后一直采集到收满目标':''}`,'info',{jobId,plan:planned.plan,basedOn:planned.basedOn??null,reinforce,session:n});
   await this.transition(r,'warming',t.recommend?`获取推荐：第 ${n} 次会话已排队（${trainedHere?'跳过训练，直接获取':planned.plan==='short'?'短训后采集':'完整训练后采集'}）`:`探索训练：训练任务已排队（${TRAIN.startWithinMinutes} 分钟内未开始则跳过）`);
   return false;
+ }
+ /** R102: the seed pool of one sentence — accepted authors with their target posts, newest training first, deduplicated. */
+ async seedPoolFor(brief:string,viewer:string):Promise<PoolSeed[]>{
+  const rows=await this.store.query(`SELECT actions->'seedPool' AS pool FROM account_trainings WHERE kind IN ('full','short') AND jsonb_typeof(style)='object' AND style->>'brief'=$1
+   AND jsonb_typeof(actions->'seedPool')='array' AND created_at>now()-($2::int*interval '1 day') ORDER BY created_at DESC LIMIT 20`,[normalizeBrief(brief),TRAIN.brief.fast.poolDays]);
+  const out:PoolSeed[]=[];
+  for(const x of rows)for(const s of x.pool as any[]){
+   const u=typeof s?.username==='string'?usernameOf(s.username):'';
+   if(!u||u===viewer.toLowerCase()||out.some(o=>o.username===u))continue;
+   out.push({username:u,codes:(Array.isArray(s.codes)?s.codes:[]).filter((c:unknown):c is string=>typeof c==='string'&&/^[A-Za-z0-9_-]{5,40}$/.test(c)).slice(0,TRAIN.seedTargets)});
+   if(out.length>=TRAIN.brief.seedTarget)return out;
+  }
+  return out;
  }
  /** R64: after a recommend session — target reached → completed; else one more session (short training) when allowed. */
  private async afterRecommendSession(r:any,t:TrainingRequest['training'],a:AccountRow,j:any):Promise<boolean>{
@@ -992,8 +1180,8 @@ export class ExploreTrainingService{
   if(runActive)failures.push('本任务还有排队或进行中的任务');
   const [other]=await this.store.query('SELECT id FROM runs WHERE id<>$1 AND state <> ALL($2) AND account_ids ? $3 LIMIT 1',[r.id,FINAL,a.id]);
   if(other)failures.push(`账号在其它未结束任务 ${String(other.id).slice(0,8)} 中`);
-  const seeds=(r.request as TrainingRequest).seeds.map(usernameOf);
-  const planned=await this.planFor(a.id,seeds);
+  const seeds=(r.request as TrainingRequest).seeds.map(usernameOf),brief=cardOf(r)?briefOf(r):null;
+  const planned=await this.planFor(a.id,seeds,brief);
   if(planned.plan!=='short')failures.push('账号没有兼容的成功训练（恢复只做短训，不做完整训练）');
   const today=dayIn(a.timezone??'UTC'),day=await this.store.day(a.id,today);
   if(day.restricted)failures.push(`今天已触发限制（${day.restriction??'—'}）`);
@@ -1002,7 +1190,7 @@ export class ExploreTrainingService{
   const [{n:sessions}]=await this.store.query("SELECT count(*)::int AS n FROM jobs WHERE run_id=$1 AND kind='explore_train' AND started_at IS NOT NULL",[r.id]);
   const limit=config.collectSessionsPerDay;
   if(day.collect_sessions>limit)failures.push(`账号今日采集次数 ${day.collect_sessions} 已超过上限 ${limit}，恢复额度（+1）也不够；不恢复`);
-  const reinforce=planned.plan==='short'?await this.reinforceFor(a.id,seeds,planned.style):null;
+  const reinforce=planned.plan==='short'?await this.reinforceFor(a.id,seeds,planned.style,brief):null;
   return {applies:true as const,a,failures,info:{accepted,target:t.recommend.target,minScore:t.recommend.minScore,collectMinutes:t.recommend.collectMinutes,sessions,
    day:today,collectUsed:day.collect_sessions,collectLimit:limit,extraAllowance:day.collect_sessions>=limit,reinforce,interruptedJob:j.id,error:j.error_code}};
  }
@@ -1016,7 +1204,7 @@ export class ExploreTrainingService{
      `已收录 ${i.accepted}/${i.target}（本任务已有的候选全部保留，去重沿用）：恢复后只采集剩余的 ${i.target===null?'（不限人数）':i.target-i.accepted} 位，≥${i.minScore} 分收录，收满 ${i.target} 位即停止`,
      `同一任务、同一账号 ${c.a?maskUsername(c.a.username):'—'}、同一代理、同一比特环境与训练保留：先短训 ${TRAIN.shortMinutes} 分钟${i.reinforce?`（先看种子 @${i.reinforce.seed} 的一条目标帖${i.reinforce.codes.length?'，历史记录的原帖':''}）`:''}，然后同一会话采集 ≤${i.collectMinutes} 分钟；窗口最后停在 /explore/`,
      i.extraAllowance?`账号今日采集次数 ${i.collectUsed}/${i.collectLimit} 已用完：本次恢复使用一次额外的恢复额度（只此一次、只限本任务），真实计数照常加 1，变为 ${i.collectUsed+1}，不清零、不回退`:`账号今日采集次数 ${i.collectUsed}/${i.collectLimit}，在正常额度内`,
-     `这是本任务第 ${i.sessions+1} 次获取会话（R78 起不限次数）；不采购、不登录、不换号；关注/点赞/收藏/主页读取的每日上限都不变；之后不会自动安排训练`,
+     `这是本任务第 ${i.sessions+1} 次获取会话（R78 起不限次数）；不采购、不登录、不换号；训练互动不设数量上限（R110），主页读取的每日上限不变；之后不会自动安排训练`,
      `被中断的任务（${String(i.interruptedJob).slice(0,8)}，${i.error}）与所有计数都保留；只允许恢复这一次`]:[]};
   }
   if(c.totpContinue)

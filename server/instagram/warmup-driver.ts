@@ -6,7 +6,7 @@ import {isPreClickAbort} from './human';
 import type {Surface} from '../domain/warmup-policy';
 import type {Response} from 'playwright';
 import {FeedInterceptor,normalizeMedia,type WebCandidate} from './collectors';
-import {POST,URLS} from './selectors';
+import {ICON,NEXT_LABEL,POST,svgLabels,URLS} from './selectors';
 import type {InstagramPage} from './web-page';
 
 export type ContentItem={key:string;author:string;caption:string;coverUrl:string|null;surface:Surface};
@@ -153,7 +153,7 @@ export async function readPostRecord(ig:InstagramPage,code:string,expectAuthor?:
 }
 
 /** The post's share icon: "Share" on a fully loaded post page, "Share Post" in the SPA post dialog (R42 evidence). */
-export const SHARE_ICON='svg[aria-label="Share"], svg[aria-label="Share Post"]';
+export const SHARE_ICON=svgLabels(ICON.share);
 
 /** Bounded wait for asynchronously rendered keyword/tag result tiles. */
 export const TILE_WAIT_MS=12_000;
@@ -297,7 +297,7 @@ export class WebWarmupDriver implements WarmupDriver{
   const dialog=page.locator('[role="dialog"]:visible').filter({has:page.locator('article, video, img')}).last();
   if(await dialog.count())return dialog;
   if(this.surface==='reels'){
-   const reels=page.locator('main video').locator('xpath=ancestor::*[.//*[@aria-label="Like" or @aria-label="Unlike"]][1]');
+   const reels=page.locator('main video').locator(`xpath=ancestor::*[.//*[${[...ICON.like,...ICON.unlike].map(l=>`@aria-label="${l}"`).join(' or ')}]][1]`);
    const n=await reels.count();let best:Locator|null=null,bestDist=Infinity;const vh=(page.viewportSize()?.height??900)/2;
    for(let i=0;i<Math.min(n,6);i++){const b=await reels.nth(i).boundingBox();if(!b)continue;const d=Math.abs(b.y+b.height/2-vh);if(d<bestDist){bestDist=d;best=reels.nth(i);}}
    return best;
@@ -355,7 +355,7 @@ export class WebWarmupDriver implements WarmupDriver{
    return;
   }
   if(await page.locator('[role="dialog"]:visible').count()){
-   const nextBtn=page.getByRole('button',{name:/^(?:Next|下一个)$/i}).last();
+   const nextBtn=page.getByRole('button',{name:NEXT_LABEL}).last();
    if(this.surface!=='explore'&&this.surface!=='keyword_search'&&await nextBtn.isVisible().catch(()=>false)){await this.browseClick(nextBtn,'next_button');await this.ig.human.pause(900,1800);return;}
    await page.keyboard.press('Escape');await this.ig.human.pause(600,1300);
    if(!await this.openNextTile())await this.openNextTile();
@@ -376,14 +376,14 @@ export class WebWarmupDriver implements WarmupDriver{
  private async actionBar(box:Locator):Promise<Locator|null>{
   // R42 (observed 2026-10-20, .local-review/r42-spa-actionbar-readonly.json, post DeOKKmMhDNT): the SPA post dialog
   // labels the share icon "Share Post", the fully loaded post page "Share" — exactly these two, nothing broader.
-  const page=this.ig.page,bar=(scope:Locator)=>scope.locator('section, div').filter({has:page.locator('svg[aria-label="Comment"]')}).filter({has:page.locator(SHARE_ICON)}).filter({has:page.locator('svg[aria-label="Save"], svg[aria-label="Remove"], svg[aria-label="Unsave"]')});
+  const page=this.ig.page,bar=(scope:Locator)=>scope.locator('section, div').filter({has:page.locator(svgLabels(ICON.comment))}).filter({has:page.locator(SHARE_ICON)}).filter({has:page.locator(svgLabels([...ICON.save,...ICON.unsave]))});
   const inner=bar(box).filter({hasNot:bar(page.locator(':scope'))});
   const n=await inner.count();this.counts.bar=n;
   return n===1?inner:null;
  }
  /** Exactly one icon button with this label inside the bar (the post's own control), else null. */
- private async barButton(bar:Locator,labels:string[]){
-  const btn=bar.locator(labels.map(l=>`svg[aria-label="${l}"]`).join(', ')).locator('xpath=ancestor::*[@role="button" or self::button][1]');
+ private async barButton(bar:Locator,labels:readonly string[]){
+  const btn=bar.locator(svgLabels(labels)).locator('xpath=ancestor::*[@role="button" or self::button][1]');
   const n=await btn.count();this.counts.button=n;
   return n===1?btn:null;
  }
@@ -421,16 +421,17 @@ export class WebWarmupDriver implements WarmupDriver{
   if(!await this.stillCurrent(item))return this.fail('not_current','unconfirmed');
   const box=await this.container();if(!box)throw new AppError('like_target_missing','未找到当前内容');
   const bar=await this.actionBar(box);if(!bar)return this.fail(`action_bar_count_${this.counts.bar}`,'unconfirmed');
-  if(await bar.locator('svg[aria-label="Unlike"]').count())return 'already';
-  const like=await this.barButton(bar,['Like']);
+  const unlike=svgLabels(ICON.unlike);
+  if(await bar.locator(unlike).count())return 'already';
+  const like=await this.barButton(bar,ICON.like);
   if(!like)return this.fail(`like_button_count_${this.counts.button}`,'unconfirmed');
   if(!await like.isVisible().catch(()=>false))return this.fail('like_button_hidden','unconfirmed');
   await this.ig.guard(false);
   const pre=await this.interactionClick(like,'like');if(pre)return this.fail(pre,'unconfirmed');
-  try{await bar.locator('svg[aria-label="Unlike"]').first().waitFor({state:'visible',timeout:5000});}catch{return this.fail('clicked_no_unlike_5s','unconfirmed');}
+  try{await bar.locator(unlike).first().waitFor({state:'visible',timeout:5000});}catch{return this.fail('clicked_no_unlike_5s','unconfirmed');}
   // R64 (as in the manual run): read the state again after a short delay — a flip that does not hold is not a like.
   await this.ig.human.pause(1200,2000);
-  return await bar.locator('svg[aria-label="Unlike"]').count().catch(()=>0)>0?'liked':this.fail('like_not_kept_after_delay','unconfirmed');
+  return await bar.locator(unlike).count().catch(()=>0)>0?'liked':this.fail('like_not_kept_after_delay','unconfirmed');
  }
  async follow(item:ContentItem){
   if(!await this.stillCurrent(item))return 'unconfirmed';
@@ -453,9 +454,9 @@ export class WebWarmupDriver implements WarmupDriver{
   if(!await this.stillCurrent(item))return this.fail('not_current','unconfirmed' as const);
   const box=await this.container();if(!box)return this.fail('no_container','unconfirmed' as const);
   const bar=await this.actionBar(box);if(!bar)return this.fail(`action_bar_count_${this.counts.bar}`,'unconfirmed' as const);
-  const removeSel='svg[aria-label="Remove"], svg[aria-label="Unsave"]';
+  const removeSel=svgLabels(ICON.unsave);
   if(await bar.locator(removeSel).count())return 'already' as const;
-  const btn=await this.barButton(bar,['Save']);
+  const btn=await this.barButton(bar,ICON.save);
   if(!btn)return this.fail(`save_button_count_${this.counts.button}`,'unconfirmed' as const);
   await this.ig.guard(false);
   const pre=await this.interactionClick(btn,'save');if(pre)return this.fail(pre,'unconfirmed' as const);

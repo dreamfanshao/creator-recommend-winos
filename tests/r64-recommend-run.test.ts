@@ -44,14 +44,15 @@ const addTraining=(store:Store,acc:string,o:{success:boolean;kind?:string;seeds?
  [randomUUID(),acc,o.kind??'full',o.success,JSON.stringify(o.seeds??ART_U),JSON.stringify({targetStyle:'art',criteria:['a','b','c'],language:'English',region:'',keywords:[],hashtags:[]})]);
 const addAccepted=async(store:Store,run:string,n:number,from=0)=>{for(let i=from;i<from+n;i++)await store.query("INSERT INTO candidates(id,run_id,username,source,label,stage,verdict,reason,score,media_code) VALUES($1,$2,$3,'explore','Explore 推荐网格帖','verified','accepted','ok',$4,$5)",[randomUUID(),run,`artist_${i}`,60+(i%40),`code${i}`]);};
 
-test('the normal API without a mode creates a "get recommendations" run (training + ≥60 score); it needs ≥2 seeds and has no country filter; old modes stay explicit',async()=>{
+test('the normal API without a mode creates a "get recommendations" run (training + ≥60 score); seeds: none (R101 one-sentence mode) or ≥2, never 1; no country filter; old modes stay explicit',async()=>{
  assert.equal(runInput.parse({seeds:ART}).mode,'explore');
  const w=await world({adopted:true});
  const run=await w.runs.create({request:'',target:50,seeds:ART},'api');
  const [row]=await w.store.query('SELECT request,target FROM runs WHERE id=$1',[run.id]);
  assert.equal(row.request.mode,'explore');assert.equal(row.target,50);
  assert.deepEqual(row.request.training.recommend,{target:50,minScore:60,collectMinutes:40,via:'explore',minutes:null});// R86: API collection by defaultassert.equal(row.request.training.interactions,true);
- await assert.rejects(w.runs.create({request:'art creators',target:5},'api'),(e:any)=>e.code==='invalid_request'&&/至少 2 个参考主页/.test(e.message));
+ // R101: no seeds = the one-sentence mode (tests/r101-brief-training.test.ts); a single seed is still refused
+ await assert.rejects(w.runs.create({request:'art creators',target:5,seeds:[ART[0]]},'api'),(e:any)=>e.code==='invalid_seeds'&&/至少需要 2 个/.test(e.message));
  await assert.rejects(w.runs.create({target:5,seeds:ART,country:'US'},'api'),(e:any)=>/国家/.test(e.message));
  const long=await w.runs.create({request:'phone reviewers',target:1,mode:'long'},'ui');
  assert.equal((await w.store.query('SELECT request FROM runs WHERE id=$1',[long.id]))[0].request.mode,'long');
@@ -311,5 +312,37 @@ test('preview of a recommend run describes what will really happen (collection a
  assert.match(text,/时间从任务第一次开始获取时计时/);assert.match(text,/之后自动开下一次会话（先短训 3 分钟）继续，直到满足终止条件/);// R86
  assert.doesNotMatch(text,/不采集候选|首登（同一账号/);
  assert.equal(p.plan.training?.plan,'full');
+ await w.d.close();
+});
+
+test('R94: a successful seed-only training (no style, stored as the JSON value null by older code) never plans a short session; recordTraining stores no style as SQL NULL',async()=>{
+ const w=await world({adopted:true});
+ await w.store.query("INSERT INTO account_trainings(id,account_id,kind,success,state,seeds,style,started_at,finished_at) VALUES($1,$2,'full',true,'completed',$3::jsonb,'null'::jsonb,now(),now())",[randomUUID(),w.rez,JSON.stringify(ART_U)]);
+ assert.equal((await w.svc.planFor(w.rez,ART_U)).plan,'full','JSON null is not a style');
+ const {recordTraining}=await import('../server/services/explore-training-job');
+ await recordTraining(w.store,{accountId:w.rez,runId:null,jobId:randomUUID(),kind:'full',success:true,state:'completed',seeds:ART_U,style:null,startedAt:Date.now(),actions:{}});
+ assert.equal((await w.store.query("SELECT count(*)::int AS n FROM account_trainings WHERE account_id=$1 AND style IS NULL",[w.rez]))[0].n,1);
+ assert.equal((await w.svc.planFor(w.rez,ART_U)).plan,'full');
+ await addTraining(w.store,w.rez,{success:true});
+ const p=await w.svc.planFor(w.rez,ART_U);assert.equal(p.plan,'short');assert.equal(p.style.targetStyle,'art','a real style still plans the short session');
+ await w.d.close();
+});
+
+test('R98: a first login that stopped on a kept 2FA page (password submitted today, no code) is continued there ONCE in the run (no password again); then the account is dropped for this run',async()=>{
+ const w=await world({adopted:true});
+ await w.store.query("UPDATE accounts SET ever_logged_in=false,status='provisioned',status_reason='',cooldown_until=NULL,login_hold=NULL WHERE id=$1",[w.rez]);
+ const run=await w.runs.create({target:50,seeds:ART},'ui');
+ const logins=async()=>w.store.query("SELECT state,payload FROM jobs WHERE run_id=$1 AND account_id=$2 AND kind='login' ORDER BY created_at",[run.id,w.rez]);
+ for(let i=0;i<4&&!(await logins()).length;i++)await w.svc.advance(run.id);
+ assert.equal((await logins()).length,1,'plain first login queued');assert.notEqual((await logins())[0].payload?.totpResume,true);
+ await w.store.query("UPDATE jobs SET state='failed',started_at=now(),finished_at=now(),error_code='totp_form_unrecognized',message='2FA 页面控件不符合严格条件' WHERE run_id=$1 AND kind='login' AND state='queued'",[run.id]);
+ await w.store.query('UPDATE account_days SET logins=1,login_attempts=1,totp_submits=0 WHERE account_id=$1 AND day=$2',[w.rez,w.today]);
+ await w.svc.advance(run.id);
+ const l2=await logins();
+ assert.equal(l2.length,2);assert.equal(l2[1].payload.totpResume,true,'continue the kept 2FA page');
+ assert.ok((await w.store.query("SELECT 1 FROM run_events WHERE run_id=$1 AND message LIKE '%接着这个页面继续一次（不重输密码）%'",[run.id])).length);
+ await w.store.query("UPDATE jobs SET state='failed',started_at=now(),finished_at=now(),error_code='totp_context_lost',message='窗口不在 2FA 页' WHERE run_id=$1 AND kind='login' AND state='queued'",[run.id]);
+ await w.svc.advance(run.id);
+ assert.equal((await logins()).length,2,'no third login of this account in the run (never a second continuation)');
  await w.d.close();
 });

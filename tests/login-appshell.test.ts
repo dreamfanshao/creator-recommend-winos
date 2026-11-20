@@ -33,6 +33,9 @@ test('login form: hidden/duplicate/non-empty fields and ambiguous buttons are re
   ['no forms',[],'no_login_form'],
  ];
  for(const [label,forms,reason] of cases)assert.deepEqual(chooseLoginForm(forms),{ok:false,reason},label);
+ // R109 prefilled: only the chosen visible user / password fields may hold a value; the values are compared afterwards
+ assert.deepEqual(chooseLoginForm([{...NEW_FORM,fields:[f('email','text',true,false),f('pass','password',true,false)]}],{prefilled:true}),{ok:true,formIndex:0,userName:'email',passName:'pass'});
+ assert.deepEqual(chooseLoginForm([{...NEW_FORM,fields:[...NEW_FORM.fields,f('pass','password',false,false)]}],{prefilled:true}),{ok:false,reason:'non_empty_login_field'},'a hidden duplicate with a value is still refused');
 });
 
 /** Minimal InstagramPage double for loginWithPassword: records navigation and typing targets. */
@@ -58,7 +61,7 @@ test('login uses the root form when it is unique and empty; /accounts/login/ is 
 });
 
 test('no usable root form and a failing /accounts/login/ → login_form_unavailable, nothing typed',async()=>{
- const t=fakeIg({rootForms:[{...NEW_FORM,fields:[f('email','text',true,false),f('pass','password')]}],loginPageThrows:true});
+ const t=fakeIg({rootForms:[{...NEW_FORM,fields:[...NEW_FORM.fields,f('pass','password',false,false)]}],loginPageThrows:true});
  await assert.rejects(loginWithPassword(t.ig,creds,{record:async()=>{}}),(e:any)=>e.code==='login_form_unavailable'&&/non_empty_login_field/.test(e.message));
  assert.deepEqual(t.typed,[]);
  const u=fakeIg({rootForms:[],loginForms:[NEW_FORM,OLD_FORM]});

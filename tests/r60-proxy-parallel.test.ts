@@ -48,11 +48,13 @@ test('sharing: capacity 5 + parallel on the configured proxy WITHOUT retiring it
  await w.d.close();
 });
 
-test('sharing limits: 6 refused (API and DB), capacity below current accounts refused, parallel needs >1, burned proxy refused',async()=>{
+test('sharing limits: 7 refused (API and DB; R95: up to 6), capacity below current accounts refused, parallel needs >1, burned proxy refused',async()=>{
  const w=await world();
- await assert.rejects(w.sharing.preview(w.p38,{shareLimit:6,parallel:true}));
+ await assert.rejects(w.sharing.preview(w.p38,{shareLimit:7,parallel:true}));
+ await w.sharing.preview(w.p38,{shareLimit:6,parallel:true});// R95: 6 accepted
  await assert.rejects(w.sharing.preview(w.p38,{shareLimit:1,parallel:true}),'parallel with one account makes no sense');
- await assert.rejects(w.store.query('UPDATE proxies SET share_limit=6 WHERE id=$1',[w.p38]),'DB constraint 1..5');
+ await assert.rejects(w.store.query('UPDATE proxies SET share_limit=7 WHERE id=$1',[w.p38]),'DB constraint 1..6 (R95)');
+ await w.store.query('UPDATE proxies SET share_limit=6 WHERE id=$1',[w.p38]);// R95: 6 is allowed
  await w.store.query('UPDATE proxies SET share_limit=5 WHERE id=$1',[w.p38]);
  await w.acct('second');
  const p=await w.sharing.preview(w.p38,{shareLimit:1,parallel:false});
@@ -60,10 +62,10 @@ test('sharing limits: 6 refused (API and DB), capacity below current accounts re
  const b=await world({burned:true});
  const pb=await b.sharing.preview(b.p38,{shareLimit:5,parallel:true});
  assert.equal(pb.ok,false);assert.match(pb.failures.join(),/烧毁/);
- // the R56 re-qualification accepts 5 too (same upper bound everywhere)
+ // the R56 re-qualification accepts 6 too (same upper bound everywhere; R95)
  const reuse=new ProxyReuseService(b.store,{cloudPc:{profilesWithProxy:async()=>[],profileRunning:async()=>false}} as any);
- await assert.rejects(reuse.preview(b.p38,{shareLimit:6}));
- assert.equal((await reuse.preview(b.p38,{shareLimit:5})).newShareLimit,5);
+ await assert.rejects(reuse.preview(b.p38,{shareLimit:7}));
+ assert.equal((await reuse.preview(b.p38,{shareLimit:6})).newShareLimit,6);
  await w.d.close();await b.d.close();
 });
 

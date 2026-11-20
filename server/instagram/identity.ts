@@ -85,7 +85,47 @@ export async function exportSession(context:BrowserContext,userId:string):Promis
  return sessionBackupSchema.parse({savedAt:new Date().toISOString(),userId,cookies:cookies.map(c=>({name:c.name,value:c.value,domain:c.domain,path:c.path,expires:c.expires,httpOnly:c.httpOnly,secure:c.secure,sameSite:c.sameSite}))});
 }
 
-/** Restore a backup made in this same profile (never cookies from another source such as legacy sessionids). */
+/**
+ * R115 (user decision 2026-10-27: "商家会给我cookie，能用cookie去登吗，被风控的概率小"): the session the account's supplier
+ * delivered, pasted as a cookie export (a JSON array: Cookie-Editor / EditThisCookie / browser format) or as a Cookie
+ * header ("name=value; …"). Only Instagram-domain cookies are kept; sessionid and a numeric ds_user_id must be there
+ * (ds_user_id is the account id the identity check compares later). Values are never logged; the result is sealed by
+ * the caller. Anything unreadable → null with a reason.
+ */
+export function parseImportedCookies(text:string,now=Date.now()):{ok:true;backup:SessionBackup;names:string[]}|{ok:false;reason:string}{
+ const s=text.trim();if(!s||s.length>100_000)return {ok:false,reason:'Cookie 内容为空或过长'};
+ const yearOn=Math.floor(now/1000)+365*86400;
+ const same=(v:unknown):'Strict'|'Lax'|'None'=>{const x=String(v??'').toLowerCase();return x==='strict'?'Strict':x==='lax'?'Lax':'None';};
+ let rows:{name:string;value:string;domain:string;path:string;expires:number;httpOnly:boolean;secure:boolean;sameSite:'Strict'|'Lax'|'None'}[]=[];
+ if(s.startsWith('[')||s.startsWith('{')){
+  let raw:unknown;try{raw=JSON.parse(s);}catch{return {ok:false,reason:'JSON 无法解析'};}
+  const list=Array.isArray(raw)?raw:Array.isArray((raw as any)?.cookies)?(raw as any).cookies:null;
+  if(!list)return {ok:false,reason:'JSON 里没有 cookie 列表'};
+  for(const c of list.slice(0,300)){
+   if(!c||typeof c.name!=='string'||typeof c.value!=='string')continue;
+   const domain=typeof c.domain==='string'&&c.domain?c.domain:'.instagram.com';
+   const exp=Number(c.expirationDate??c.expires??c.expiry);
+   rows.push({name:c.name,value:c.value,domain,path:typeof c.path==='string'&&c.path?c.path:'/',expires:Number.isFinite(exp)&&exp>0?Math.floor(exp):yearOn,
+    httpOnly:c.httpOnly===true,secure:c.secure!==false,sameSite:same(c.sameSite)});
+  }
+ }else{
+  for(const part of s.replace(/^cookie:\s*/i,'').split(/;\s*/)){
+   const i=part.indexOf('=');if(i<=0)continue;
+   const name=part.slice(0,i).trim(),value=part.slice(i+1).trim();
+   if(!/^[A-Za-z0-9_.-]{1,64}$/.test(name))return {ok:false,reason:'Cookie 字符串里有无法识别的名字'};
+   rows.push({name,value,domain:'.instagram.com',path:'/',expires:yearOn,httpOnly:['sessionid','ds_user_id'].includes(name),secure:true,sameSite:'None'});
+  }
+ }
+ rows=rows.filter(c=>/(^|\.)instagram\.com$/.test(c.domain.replace(/^\./,'')));
+ const ds=rows.find(c=>c.name==='ds_user_id')?.value??'';
+ if(!rows.some(c=>c.name==='sessionid'&&c.value))return {ok:false,reason:'没有 sessionid'};
+ if(!/^\d{1,30}$/.test(ds))return {ok:false,reason:'没有数字形式的 ds_user_id'};
+ const parsed=sessionBackupSchema.safeParse({savedAt:new Date(now).toISOString(),userId:ds,cookies:rows});
+ if(!parsed.success)return {ok:false,reason:'Cookie 字段格式不符合要求'};
+ return {ok:true,backup:parsed.data,names:[...new Set(rows.map(c=>c.name))].sort()};
+}
+
+/** Restore a backup made in this same profile — or (R115) the supplier session imported for this never-logged-in account. */
 export async function restoreSession(context:BrowserContext,backup:SessionBackup){
  const parsed=sessionBackupSchema.parse(backup);
  await context.addCookies(parsed.cookies.filter(c=>c.domain.endsWith('instagram.com')));

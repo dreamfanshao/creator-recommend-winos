@@ -45,9 +45,10 @@ const PAGE=(o:{delayMs?:number;staysDisabled?:boolean;neverRender?:boolean;answe
  };
  ${o.neverRender?'':`setTimeout(render,${o.delayMs??0});`}
 </script></body></html>`;
-async function open(body:string):Promise<{page:Page;ig:InstagramPage}>{
- const context=await browser.newContext({viewport:{width:900,height:900}});
- await context.route('**/*',r=>{const u=new URL(r.request().url());if(u.hostname==='www.instagram.com'&&u.pathname==='/accounts/login/two_step_verification')return r.fulfill({status:200,contentType:'text/html',body});return r.fulfill({status:204,body:''});});
+const loads={n:0};
+async function open(body:string|((n:number)=>string)):Promise<{page:Page;ig:InstagramPage}>{
+ const context=await browser.newContext({viewport:{width:900,height:900}});loads.n=0;
+ await context.route('**/*',r=>{const u=new URL(r.request().url());if(u.hostname==='www.instagram.com'&&u.pathname==='/accounts/login/two_step_verification'){loads.n++;return r.fulfill({status:200,contentType:'text/html',body:typeof body==='string'?body:body(loads.n)});}return r.fulfill({status:204,body:''});});
  const page=await context.newPage();await page.goto(URL2FA);
  return {page,ig:new InstagramPage(page,Date.now()+5*60_000)};
 }
@@ -117,6 +118,29 @@ test('controls never render within the bounded wait: totp_form_unrecognized with
   assert.equal(r.diag.path,'totp_path');assert.deepEqual(r.diag.inputs,[]);assert.equal(typeof r.diag.bodyTextLength,'number');
   assert.ok(!JSON.stringify(r.diag).includes('authentication app you set up'),'no page text in the diagnostics');
   assert.equal(s.submits,0);assert.ok(!s.states.includes('typing_totp'));
+  assert.equal(loads.n,2,'R97: a blank 2FA page is reloaded once, not more');assert.equal(r.diag.blankReload,'done');
+ }finally{Object.assign(TOTP_RENDER_WAIT,saved);await page.context().close();}
+});
+
+test('R97: a 2FA page that stays completely blank renders after ONE reload in place → one fresh code, one press (no password, same URL)',{skip},async()=>{
+ const saved={...TOTP_RENDER_WAIT};TOTP_RENDER_WAIT.ms=2500;TOTP_RENDER_WAIT.pollMs=500;
+ const {page,ig}=await open(n=>PAGE(n===1?{neverRender:true}:{delayMs:300}));
+ try{
+  const now=freshClock(),{s,hooks}=hooksFor(now);
+  const r=await continueFromTotpPage(ig,SECRET,hooks);
+  assert.deepEqual(r,{ok:true});assert.equal(loads.n,2);
+  assert.equal(new URL(page.url()).pathname,'/accounts/login/two_step_verification');
+  assert.equal(await page.evaluate(()=>(window as any).__presses),1);assert.equal(s.submits,1);
+ }finally{Object.assign(TOTP_RENDER_WAIT,saved);await page.context().close();}
+});
+
+test('R97: a rendered but unexpected 2FA page is never reloaded',{skip},async()=>{
+ const saved={...TOTP_RENDER_WAIT};TOTP_RENDER_WAIT.ms=1500;TOTP_RENDER_WAIT.pollMs=500;
+ const {page,ig}=await open('<!doctype html><html><body><main><h1>Something else entirely</h1><p>Unexpected text</p></main></body></html>');
+ try{
+  const {hooks}=hooksFor(freshClock());
+  const r=await continueFromTotpPage(ig,SECRET,hooks) as any;
+  assert.equal(r.reason,'totp_form_unrecognized');assert.equal(loads.n,1,'not blank → no reload');
  }finally{Object.assign(TOTP_RENDER_WAIT,saved);await page.context().close();}
 });
 

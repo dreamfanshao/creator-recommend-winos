@@ -3,7 +3,7 @@ import {AppError} from '../core/errors';
 import {type Rng} from '../core/util';
 import {Human} from './human';
 import {RestrictionGuard,restrictionFromUrl,routeCategory,surfaceText} from './restriction';
-import {DISMISS_LABELS,IG_ORIGIN,LOGIN,URLS} from './selectors';
+import {DECLINE_LABELS,DISMISS_LABELS,IG_ORIGIN,LOGIN,URLS} from './selectors';
 
 /** The only pages open() may load (fixed strings from URLS, never taken from the page). */
 const OPEN_TARGETS:Readonly<Record<'home'|'explore'|'reels'|'people',string>>=Object.freeze({home:URLS.home,explore:URLS.explore,reels:URLS.reels,people:URLS.people});
@@ -68,7 +68,7 @@ export class InstagramPage{
    const count=await candidates.count();if(!count)return i;
    // Prefer "Not now"-style declines over accepts; cookie banners: decline optional first.
    let target=candidates.first();
-   for(let k=0;k<count;k++){const t=(await candidates.nth(k).innerText().catch(()=>'')).trim();if(/^(?:Not now|Not Now|以后再说|暂不|Decline optional cookies|Only allow essential cookies|拒绝可选 Cookie)$/.test(t)){target=candidates.nth(k);break;}}
+   for(let k=0;k<count;k++){const t=(await candidates.nth(k).innerText().catch(()=>'')).trim();if(DECLINE_LABELS.test(t)){target=candidates.nth(k);break;}}
    await this.human.click(target);await this.human.pause(800,1600);
   }
   return max;

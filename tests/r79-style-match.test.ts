@@ -12,6 +12,7 @@ import {Database,type DbService} from '../server/core/db';
 import {Store} from '../server/services/store';
 import {JobsService} from '../server/services/jobs.service';
 import {ProxiesService} from '../server/services/proxies.service';
+import {regionsConflict} from '../server/ai/explore-training-intelligence';
 import {ExploreTrainingService} from '../server/services/explore-training.service';
 import {RunsService} from '../server/services/runs.service';
 import {AccountsService} from '../server/services/accounts.service';
@@ -70,8 +71,8 @@ async function pastRun(w:W,acc:string,seeds:string[],o:{mode?:string;session?:'d
  return id;
 }
 const trained=(w:W,acc:string,seeds:string[],style='Tech review and gadget showcase')=>w.store.query("INSERT INTO account_trainings(id,account_id,kind,success,state,seeds,style,started_at,finished_at) VALUES($1,$2,'full',true,'completed',$3::jsonb,$4::jsonb,now(),now())",[randomUUID(),acc,JSON.stringify(seeds),JSON.stringify({targetStyle:style,criteria:['a','b','c']})]);
-const preview=(w:W,seeds:string[])=>w.svc.preview({seeds,account:{mode:'auto'},interactions:true,recommend:{target:50}});
-const create=(w:W,seeds:string[])=>w.runs.create({request:'',target:50,seeds:seeds.map(url)},'ui');
+const preview=(w:W,seeds:string[],request?:string)=>w.svc.preview({seeds,account:{mode:'auto'},interactions:true,recommend:{target:50},...(request?{request}:{})});
+const create=(w:W,seeds:string[],request='')=>w.runs.create({request,target:50,seeds:seeds.map(url)},'ui');
 
 test('a run the account was only listed in (it stopped at the window open, no session) gives no style: the account is clean — first login + full training in the new run, nothing bought',async()=>{
  const w=await world();
@@ -97,14 +98,17 @@ test('content match: an account warmed on other makeup creators is "similar" whe
  const w=await world({ai:'same'});
  const vib=await account(w,'vib_beauty');
  await pastRun(w,vib,BEAUTY_OLD,{mode:'quick',session:'done',state:'cancelled'});
- const pv=await preview(w,MAKEUP);
+ const BRIEF='makeup tutorial creators';// R99: a 'same' needs real evidence of the seeds or the requester's brief
+ const pv=await preview(w,MAKEUP,BRIEF);
  assert.equal(pv.plan.account.picked?.id,vib);assert.equal(pv.plan.account.picked.kind,'similar');assert.equal(pv.plan.account.picked.plan,'full');
  assert.match(pv.consequences[0],/AI 判断风格内容相同（种子不同，先完整训练）/);
  assert.equal(w.aiCalls.length,1);assert.equal(w.aiCalls[0].stage,'explore_style_match');
  assert.deepEqual(w.aiCalls[0].input.requested.map((x:any)=>x.username),MAKEUP);
  assert.deepEqual(w.aiCalls[0].input.accounts[0].historySeeds.map((x:any)=>x.username),BEAUTY_OLD);
- const r=await create(w,MAKEUP);
- assert.equal(w.aiCalls.length,1,'cached: no second AI call');assert.equal(w.s.submits,0);
+ assert.equal(w.aiCalls[0].input.brief,BRIEF,'the brief goes to the AI');
+ const r=await create(w,MAKEUP,BRIEF);
+ assert.equal(w.aiCalls.length,1,'cached: no second AI call');
+ assert.ok((await w.store.query("SELECT 1 FROM run_events WHERE run_id=$1 AND message LIKE '%被 AI 判断与本任务相同（类别：makeup；理由：test）%'",[r.id])).length,'R99: the verdict is in the timeline');assert.equal(w.s.submits,0);
  const [j]=await w.store.query("SELECT payload FROM jobs WHERE run_id=$1 AND kind='explore_train'",[r.id]);
  assert.equal(j.payload.plan,'full');assert.equal(j.payload.minutes,20);
  await w.d.close();
@@ -187,4 +191,43 @@ test('R85: a training that failed / was cancelled while only reading the seeds\'
  await v.store.query("UPDATE account_trainings SET actions=jsonb_set(actions,'{seedsVisited}','1') WHERE account_id=$1",[acc]);
  assert.equal((await preview(v,MAKEUP)).plan.account.skipped.otherStyle,1,'a failed training that viewed a seed post → style');
  await v.d.close();
+});
+
+test('R95: regions — Korea vs Hong Kong conflict; the same country written differently, several regions, or an unknown side do not',()=>{
+ assert.equal(regionsConflict(['South Korea','South Korea (Seoul, Daegu)'],['Hong Kong']).conflict,true);
+ assert.equal(regionsConflict(['South Korea (Seoul)'],['Korea']).conflict,false);
+ assert.equal(regionsConflict(['United States (New York), United Kingdom (London)'],['US']).conflict,false);
+ assert.equal(regionsConflict(['Hong Kong'],['unknown']).conflict,false);
+ assert.equal(regionsConflict([undefined,'Hong Kong'],[]).conflict,false);
+ assert.equal(regionsConflict(['Japan'],['United States (Los Angeles)']).conflict,true);
+});
+
+test('R95: the AI says "same" but the seeds are from another country than the account\'s style → not the same style (the account is kept out, labelled 国家地区不同); the AI is told region / language',async()=>{
+ const w=await world({ai:'same'});
+ const KR=['cacao_kr','pocket_kr','baby_kr'],HK=['fullhk','officehk','slashhk'];
+ const tik=await account(w,'tik_hk');
+ await w.store.query("INSERT INTO account_trainings(id,account_id,kind,success,state,seeds,style,started_at,finished_at) VALUES($1,$2,'full',true,'completed',$3::jsonb,$4::jsonb,now(),now())",
+  [randomUUID(),tik,JSON.stringify(HK),JSON.stringify({targetStyle:'Hong Kong workplace commentary and career advice',criteria:['a','b'],region:'Hong Kong',language:'Traditional Chinese + English'})]);
+ await w.store.query("INSERT INTO training_reports(job_id,run_id,account_id,state,report) VALUES($1,NULL,$2,'completed',$3::jsonb)",[randomUUID(),tik,JSON.stringify({profiling:{seeds:KR.map(u=>({username:u,status:'analysed',analysis:{topic:'Korean workplace webtoons',region:'South Korea',language:'Korean'}}))}})]);
+ const pv=await preview(w,KR);
+ assert.equal(w.aiCalls[0].input.accounts[0].trainedStyle.region,'Hong Kong');assert.equal(w.aiCalls[0].input.accounts[0].trainedStyle.language,'Traditional Chinese + English');
+ assert.match(w.aiCalls[0].instruction,/country\/region and language are part of the style/);
+ assert.equal(pv.plan.account.picked,null);assert.equal(pv.plan.account.skipped.otherStyle,1);
+ assert.match(pv.consequences[0],/tik\*\*\* 国家地区不同/);
+ // the same field in the same country is still a match
+ const hk2=['hkcareer1','hkcareer2','hkcareer3'];
+ await w.store.query("INSERT INTO training_reports(job_id,run_id,account_id,state,report) VALUES($1,NULL,$2,'completed',$3::jsonb)",[randomUUID(),tik,JSON.stringify({profiling:{seeds:hk2.map(u=>({username:u,status:'analysed',analysis:{topic:'HK career tips',region:'Hong Kong'}}))}})]);
+ const pv2=await preview(w,hk2);
+ assert.equal(pv2.plan.account.picked?.id,tik);assert.equal(pv2.plan.account.picked.kind,'similar');
+ await w.d.close();
+});
+
+test('R99: seeds without any stored analysis and no brief — an AI "same" is a guess from usernames → unsure (the beauty account is not taken for Korean pet creators)',async()=>{
+ const w=await world({ai:'same'});
+ const vib=await account(w,'vib_beauty');await trained(w,vib,MAKEUP,'High-energy beauty influencer content');
+ const PETS=['1room1cat','zzangjeolmi','arang2o_o','milkyboki','som_vvely'];
+ const pv=await preview(w,PETS);
+ assert.equal(pv.plan.account.picked,null);assert.equal(pv.plan.account.skipped.otherStyle,1);
+ assert.match(pv.consequences[0],/vib\*\*\* AI 不确定/);
+ await w.d.close();
 });

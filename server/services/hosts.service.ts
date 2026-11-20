@@ -18,6 +18,14 @@ const hostInput=z.object({
  dailyOpenLimit:z.number().int().min(1).max(500).default(45),openTz:z.string().max(60).refine(isTimezone,'无效的 IANA 时区，例如 Asia/Shanghai').default('Asia/Shanghai'),enabled:z.boolean().default(true),
 }).strict();
 
+/**
+ * R60: windows kept for manual inspection after an Explore training (account hold explore_training:<run>).
+ * R100 (real 2026-10-23, run with tas***: the holds of FINISHED runs stay on the accounts until another run takes them,
+ * so their windows were never closed and the host's 5 windows were full → host_capacity): only the window of a run that
+ * is not finished yet is protected; a finished run's window may be closed when room is needed.
+ */
+export const PROTECTED_PROFILES_SQL=`SELECT a.bit_profile_id FROM accounts a JOIN runs r ON r.id::text=substring(a.login_hold from '^explore_training:(.*)$')
+ WHERE a.host_id=$1 AND a.bit_profile_id IS NOT NULL AND a.login_hold LIKE 'explore_training:%' AND r.state NOT IN ('completed','partial','failed','cancelled')`;
 /** Builds the process-wide CloudPcClient with a DB-backed daily open quota (BitBrowser free plan: 50/day). */
 export function cloudPcFactory(store:Store){
  return new CloudPcClient({
@@ -26,8 +34,7 @@ export function cloudPcFactory(store:Store){
   ...(config.bit.startupTargetGuard?{preflight:(ws:string)=>runStartupPreflight(ws)}:{}),
   describeTargets:describeTargetsForError,
   profilesOnHost:async hostId=>(await store.query("SELECT bit_profile_id FROM accounts WHERE host_id=$1 AND bit_profile_id IS NOT NULL",[hostId])).map(r=>r.bit_profile_id as string),
-  // R60: windows kept for manual inspection after an Explore training (account hold explore_training:<job>).
-  protectedProfiles:async hostId=>(await store.query("SELECT bit_profile_id FROM accounts WHERE host_id=$1 AND bit_profile_id IS NOT NULL AND login_hold LIKE 'explore_training:%'",[hostId])).map(r=>r.bit_profile_id as string),
+  protectedProfiles:async hostId=>(await store.query(PROTECTED_PROFILES_SQL,[hostId])).map(r=>r.bit_profile_id as string),
   countOpen:async hostId=>{
    const host=await store.host(hostId),day=safeDayIn(host.open_tz);
    await store.tx(async sql=>{

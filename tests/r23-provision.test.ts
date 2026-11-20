@@ -1,5 +1,7 @@
 // R23: bindable-proxy count matches bind (available_from), and a profile without a bound proxy goes back through
-// provision (rebind into the same profile, same timezone/locale only, rolled back on any failure). Offline only.
+// provision. R109 (user decision 2026-10-26: "新增ip或账号时都要新增窗口且随机指纹"): it takes any free proxy and gets a NEW
+// window (random fingerprint, the account stored in it) instead of the old window being rewritten; rolled back on any
+// failure before the new window exists. Offline only.
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
@@ -32,14 +34,15 @@ async function orphanProfile(store:Store,extra:Record<string,unknown>={}){
  for(const [k,v] of Object.entries(extra))await store.query(`UPDATE accounts SET ${k}=$2 WHERE id=$1`,[account,v]);
  return {account,host};
 }
-function fakeBit(o:{ip?:string|null;country?:string;updateFails?:boolean}={}){
- const calls:string[]=[];
+function fakeBit(o:{ip?:string|null;country?:string;createFails?:boolean;oldRunning?:boolean}={}){
+ const calls:string[]=[],inputs:any[]=[];
  const bit={checkProxy:async()=>{calls.push('check');return {ip:o.ip===undefined?'203.0.113.7':o.ip,country:o.country??'US',timezone:null,raw:{}};},
-  updateProxy:async(id:string)=>{calls.push('update:'+id);if(o.updateFails)throw new Error('bit_rejected');},
-  createProfile:async()=>{calls.push('create');return 'bitprofile-new';}};
- return {bit,calls};
+  updateProxy:async(id:string)=>{calls.push('update:'+id);},
+  createProfile:async(input:any)=>{calls.push('create');inputs.push(input);if(o.createFails)throw new Error('bit_rejected');return 'bitprofile-new';}};
+ const cloudPc={api:async()=>bit,profileRunning:async(_:unknown,id:string)=>{calls.push('running:'+id);return !!o.oldRunning&&!calls.includes('close:'+id);},closeProfile:async(_:unknown,id:string)=>{calls.push('close:'+id);}};
+ return {bit,calls,inputs,cloudPc};
 }
-const handlersWith=(store:Store,bit:any)=>new WebJobHandlers(store,null as any,null as any,{cloudPc:{api:async()=>bit},pickHost:async()=>{throw new Error('no new host');}} as any,new ProxiesService(store));
+const handlersWith=(store:Store,bit:any,cloudPc?:any)=>new WebJobHandlers(store,null as any,null as any,{cloudPc:cloudPc??{api:async()=>bit},pickHost:async()=>{throw new Error('no new host');}} as any,new ProxiesService(store));
 const provisionJob=(account:string)=>({id:randomUUID(),kind:'provision',account_id:account,run_id:null,payload:{country:'US'}} as any);
 
 test('freeCount uses the same availability as bind: a proxy released today (available tomorrow) is not free today',async()=>{
@@ -77,45 +80,59 @@ test('prepare: provisioned profile with proxy_id NULL gets a provision job (no l
  await d.close();
 });
 
-test('provision rebind: same-timezone/locale proxy is bound and written into the SAME profile; exit IP stored first',async()=>{
+test('provision with a released proxy: any free proxy is bound and a NEW window is made (random fingerprint, account stored); the old window is closed and kept',async()=>{
  const {d,store}=await db();const {account}=await orphanProfile(store);
- const other=await addProxy(store,{timezone:'America/New_York'});// first by created_at, but a different identity
- const match=await addProxy(store);
- const {bit,calls}=fakeBit();
- const res=await handlersWith(store,bit).execute(provisionJob(account),async()=>false);
- assert.deepEqual(res,{profileId:'bitprofile-old',rebound:true,checkedCountry:'US'});
- assert.deepEqual(calls,['check','update:bitprofile-old'],'no new profile, no fingerprint call');
+ const proxy=await addProxy(store,{timezone:'America/New_York'});// R109: the new window follows the new proxy's identity
+ const f=fakeBit({oldRunning:true});
+ const res=await handlersWith(store,f.bit,f.cloudPc).execute(provisionJob(account),async()=>false);
+ assert.deepEqual(res,{profileId:'bitprofile-new',checkedCountry:'US',replacedProfile:true});
+ assert.ok(!f.calls.some(c=>c.startsWith('update:')),'the old window is never rewritten');
+ assert.ok(f.calls.includes('close:bitprofile-old'),'the running old window is closed');
+ assert.equal(f.inputs[0].timezone,'America/New_York');
+ assert.deepEqual(f.inputs[0].login,{userName:(await store.account(account)).username,password:'p',totpSecret:'JBSWY3DPEHPK3PXP'},'the account is stored in the window');
  const a=await store.account(account);
- assert.deepEqual({proxy:a.proxy_id,profile:a.bit_profile_id,tz:a.timezone,locale:a.locale},{proxy:match,profile:'bitprofile-old',tz:'America/Denver',locale:'en-US'});
- assert.equal((await store.proxy(match)).exit_ip,'203.0.113.7');
- assert.equal((await store.proxy(other)).account_id,null,'the different-timezone proxy was not touched');
+ assert.deepEqual({proxy:a.proxy_id,profile:a.bit_profile_id,tz:a.timezone},{proxy,profile:'bitprofile-new',tz:'America/New_York'});
+ assert.equal((await store.proxy(proxy)).exit_ip,'203.0.113.7');
+ const [h]=await store.query("SELECT snapshot FROM account_history WHERE account_id=$1 AND action='window_replaced_new_proxy'",[account]);
+ assert.deepEqual({old:h.snapshot.oldProfileId,new:h.snapshot.newProfileId},{old:'bitprofile-old',new:'bitprofile-new'});
  await d.close();
 });
 
-test('provision rebind refuses without a same-identity proxy, without a recorded identity, or for a logged-in account',async()=>{
+test('provision with a released proxy refuses for a logged-in account and without a free proxy',async()=>{
  const {d,store}=await db();
- const {account}=await orphanProfile(store);await addProxy(store,{timezone:'America/New_York'});await addProxy(store,{locale:'es-US'});
- const {bit,calls}=fakeBit();
- await assert.rejects(handlersWith(store,bit).execute(provisionJob(account),async()=>false),(e:any)=>e.code==='no_matching_proxy');
- assert.equal((await store.account(account)).proxy_id,null);assert.deepEqual(calls,[]);
- const b=await orphanProfile(store,{timezone:null,bit_profile_id:'bitprofile-b'});await addProxy(store);
- await assert.rejects(handlersWith(store,bit).execute(provisionJob(b.account),async()=>false),(e:any)=>e.code==='profile_identity_unknown');
- const c=await orphanProfile(store,{ever_logged_in:true,bit_profile_id:'bitprofile-c'});
- await assert.rejects(handlersWith(store,bit).execute(provisionJob(c.account),async()=>false),(e:any)=>e.code==='proxy_rebind_requires_review');
- assert.deepEqual(calls,[]);
- assert.equal((await new ProxiesService(store).freeCount('US')),3,'nothing was bound');
+ const {account}=await orphanProfile(store);
+ const f=fakeBit();
+ await assert.rejects(handlersWith(store,f.bit,f.cloudPc).execute(provisionJob(account),async()=>false),(e:any)=>e.code==='no_free_proxy');
+ const c=await orphanProfile(store,{ever_logged_in:true,bit_profile_id:'bitprofile-c'});await addProxy(store);
+ await assert.rejects(handlersWith(store,f.bit,f.cloudPc).execute(provisionJob(c.account),async()=>false),(e:any)=>e.code==='proxy_rebind_requires_review');
+ assert.deepEqual(f.calls,[]);
+ assert.equal((await new ProxiesService(store).freeCount('US')),1,'nothing was bound');
  await d.close();
 });
 
-test('provision rebind rolls the binding back when the exit IP cannot be measured or the profile update fails',async()=>{
- for(const [label,opts,code] of [['no exit ip',{ip:null},'proxy_check_required'],['update fails',{updateFails:true},'bit_rejected']] as const){
+test('provision with a released proxy rolls the binding back when the exit IP cannot be measured or the window cannot be made',async()=>{
+ for(const [label,opts,code] of [['no exit ip',{ip:null},'proxy_check_required'],['create fails',{createFails:true},'bit_rejected']] as const){
   const {d,store}=await db();const {account}=await orphanProfile(store);const proxy=await addProxy(store);
-  const {bit,calls}=fakeBit(opts);
-  await assert.rejects(handlersWith(store,bit).execute(provisionJob(account),async()=>false),(e:any)=>(e.code??e.message)===code,label);
-  assert.equal((await store.account(account)).proxy_id,null,label);
+  const f=fakeBit(opts);
+  await assert.rejects(handlersWith(store,f.bit,f.cloudPc).execute(provisionJob(account),async()=>false),(e:any)=>(e.code??e.message)===code,label);
+  const a=await store.account(account);
+  assert.deepEqual({proxy:a.proxy_id,profile:a.bit_profile_id},{proxy:null,profile:'bitprofile-old'},label);
   const p=await store.proxy(proxy);
   assert.deepEqual({account:p.account_id,status:p.status,burned:p.burned},{account:null,status:'available',burned:false},label);
-  assert.ok(!calls.includes('create'),label);
   await d.close();
  }
+});
+
+test('R109: a new account\'s first window stores the account (platform, user name, password, 2FA key) and asks for a random fingerprint',async()=>{
+ const {d,store}=await db();const proxy=await addProxy(store);
+ const host=randomUUID();
+ await store.query("INSERT INTO hosts(id,name,ssh_host,ssh_user,key_path,known_hosts_path,public_ip) VALUES($1,'h-new','124.156.141.30','Administrator','/k','/kh','124.156.141.30')",[host]);
+ const id=await store.insertAccount({username:'fresh_one',credentials:{username:'fresh_one',password:'pw-9',totpSecret:'JBSWY3DPEHPK3PXP'},source:'manual'});
+ await store.query('UPDATE accounts SET host_id=$2 WHERE id=$1',[id,host]);
+ const f=fakeBit();
+ const res=await handlersWith(store,f.bit,f.cloudPc).execute(provisionJob(id),async()=>false);
+ assert.deepEqual(res,{profileId:'bitprofile-new',checkedCountry:'US'});
+ assert.deepEqual(f.inputs[0].login,{userName:'fresh_one',password:'pw-9',totpSecret:'JBSWY3DPEHPK3PXP'});
+ const a=await store.account(id);assert.equal(a.proxy_id,proxy);assert.equal(a.bit_profile_id,'bitprofile-new');assert.equal(a.status,'provisioned');
+ await d.close();
 });

@@ -11,7 +11,7 @@ import type {BitProxy} from '../infra/bitbrowser-client';
 
 export type AccountRow={id:string;username:string;status:AccountStatus;status_reason:string;country:string|null;timezone:string|null;locale:string|null;registration_country:string|null;
  topic:any;topic_key:string|null;plan:any;topic_samples?:any;topic_run_id?:string|null;login_hold?:string|null;proxy_id:string|null;host_id:string|null;bit_profile_id:string|null;profile_created_on:string|null;ever_logged_in:boolean;
- warmup_started_on:string|null;ready_at:string|null;cooldown_until:string|null;status_before_cooling:string|null;last_login_at:string|null;session_saved_at:string|null;source:string;created_at:string};
+ warmup_started_on:string|null;ready_at:string|null;cooldown_until:string|null;status_before_cooling:string|null;last_login_at:string|null;session_saved_at:string|null;source:string;order_id?:string|null;created_at:string};
 export type ProxyRow={id:string;label:string;protocol:'socks5'|'http'|'https';country:string;timezone:string;locale:string;exit_ip:string|null;expires_at:string|null;status:string;account_id:string|null;burned:boolean;available_from:string|null};
 export type HostRow={id:string;name:string;ssh_host:string;ssh_port:number;ssh_user:string;key_path:string;known_hosts_path:string;bit_api_port:number;public_ip:string|null;max_open:number;max_concurrent:number;daily_open_limit:number;open_tz:string;enabled:boolean;status:string};
 

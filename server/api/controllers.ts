@@ -6,6 +6,8 @@ import {AccountsService} from '../services/accounts.service';
 import {AccountReplacementService} from '../services/account-replacement.service';
 import {ProxyReuseService} from '../services/proxy-reuse.service';
 import {EgressRecheckService} from '../services/egress-recheck.service';
+import {ProxyEndpointService} from '../services/proxy-endpoint.service';
+import {InitializationService} from '../services/initialization.service';
 import {ExploreTrainingService} from '../services/explore-training.service';
 import {ExternalTasksService} from '../services/external-tasks.service';
 import {ProxySharingService} from '../services/proxy-sharing.service';
@@ -47,8 +49,8 @@ export class ExternalController{
 export class AdminController{
  constructor(@Inject(Store) private store:Store,@Inject(RunsService) private runs:RunsService,@Inject(AccountsService) private accounts:AccountsService,
   @Inject(ProxiesService) private proxies:ProxiesService,@Inject(HostsService) private hosts:HostsService,@Inject(AccountDuckService) private duck:AccountDuckService,@Inject(OnesProxyService) private ipSupplier:OnesProxyService,
-  @Inject(AiService) private ai:AiService,@Inject(JobsService) private jobs:JobsService,@Inject(AccountReplacementService) private replacement:AccountReplacementService,@Inject(ProxyReuseService) private proxyReuse:ProxyReuseService,@Inject(EgressRecheckService) private egressRecheck:EgressRecheckService,
-  @Inject(ProxySharingService) private sharing:ProxySharingService,@Inject(ExploreTrainingService) private training:ExploreTrainingService,@Inject(TotpResumeService) private totpResume:TotpResumeService,@Inject(AdoptSessionService) private adopt:AdoptSessionService){}
+  @Inject(AiService) private ai:AiService,@Inject(JobsService) private jobs:JobsService,@Inject(AccountReplacementService) private replacement:AccountReplacementService,@Inject(ProxyReuseService) private proxyReuse:ProxyReuseService,@Inject(EgressRecheckService) private egressRecheck:EgressRecheckService,@Inject(ProxyEndpointService) private proxyEndpoint:ProxyEndpointService,
+  @Inject(ProxySharingService) private sharing:ProxySharingService,@Inject(ExploreTrainingService) private training:ExploreTrainingService,@Inject(TotpResumeService) private totpResume:TotpResumeService,@Inject(AdoptSessionService) private adopt:AdoptSessionService,@Inject(InitializationService) private initialization:InitializationService){}
  @Post('login') login(@Body() body:any,@Res({passthrough:true}) res:any){const token=adminLogin(body?.username,body?.password);res.setHeader('Set-Cookie',sessionCookie(token));return {ok:true};}
  @Post('logout') logout(@Res({passthrough:true}) res:any){res.setHeader('Set-Cookie',`${SESSION_COOKIE}=; Path=/api; HttpOnly; SameSite=Strict; Max-Age=0`);return {ok:true};}
  @Get('me') me(){return {ok:true};}
@@ -105,6 +107,9 @@ export class AdminController{
  // R64: accept a manually restored session (verify egress + own identity without credentials; preview, then confirm).
  @Post('accounts/:id/adopt-session/preview') adoptPreview(@Param('id',uuid) id:string){return this.adopt.preview(id);}
  @Post('accounts/:id/adopt-session') adoptApply(@Param('id',uuid) id:string,@Body() body:unknown){return this.adopt.apply(id,body);}
+ // R107: move a never-logged-in account's window to another never-logged-in account of the same proxy (preview, then confirm).
+ @Post('accounts/:id/take-window/preview') takeWindowPreview(@Param('id',uuid) id:string,@Body() body:unknown){return this.adopt.moveWindowPreview(id,body);}
+ @Post('accounts/:id/take-window') takeWindow(@Param('id',uuid) id:string,@Body() body:unknown){return this.adopt.moveWindow(id,body);}
  @Post('accounts/:id/totp-resume/preview') totpResumePreview(@Param('id',uuid) id:string){return this.totpResume.preview(id);}
  @Post('accounts/:id/totp-resume') totpResumeApply(@Param('id',uuid) id:string,@Body() body:unknown){return this.totpResume.apply(id,body);}
  @Post('explore-training/:runId/resume/preview') trainingResumePreview(@Param('runId',uuid) id:string){return this.training.resumePreview(id);}
@@ -117,18 +122,32 @@ export class AdminController{
  // R59: explicit exit recheck of an account stopped by a failed exit probe (preview, then confirm).
  @Post('accounts/:id/egress-recheck/preview') accountRecheckPreview(@Param('id',uuid) id:string,@Body() body:unknown){return this.egressRecheck.preview(id,body);}
  @Post('accounts/:id/egress-recheck/confirm') accountRecheck(@Param('id',uuid) id:string,@Body() body:unknown){return this.egressRecheck.apply(id,body);}
+ // R104: edit an account's password / 2FA secret (never the username; refused while a job uses the account).
+ @Put('accounts/:id') accountUpdate(@Param('id',uuid) id:string,@Body() body:unknown){return this.accounts.update(id,body);}
+ @Post('accounts/:id/reset/preview') accountResetPreview(@Param('id',uuid) id:string){return this.initialization.preview('accounts',id);}
+ @Post('accounts/:id/reset') accountReset(@Param('id',uuid) id:string,@Body() body:unknown){return this.initialization.apply('accounts',id,body);}
+ // R108: register an existing BitBrowser window (known to no account, same proxy) as a never-logged-in account's window.
+ // R115: the supplier's session (cookies) of a never-logged-in account
+ @Post('accounts/:id/import-cookies') accountImportCookies(@Param('id',uuid) id:string,@Body() body:unknown){return this.accounts.importCookies(id,body);}
+ @Post('accounts/:id/attach-window/preview') attachWindowPreview(@Param('id',uuid) id:string,@Body() body:unknown){return this.initialization.attachWindowPreview(id,body);}
+ @Post('accounts/:id/attach-window') attachWindow(@Param('id',uuid) id:string,@Body() body:unknown){return this.initialization.attachWindow(id,body);}
  @Post('accounts/:id/:action') accountAction(@Param('id',uuid) id:string,@Param('action') action:string){return this.accounts.action(id,action);}
  @Get('accounts/:id/days') accountDays(@Param('id',uuid) id:string){return this.accounts.days(id);}
 
  @Get('proxies') proxyList(){return this.proxies.list();}
  @Post('proxies') proxyAdd(@Body() body:unknown){return this.proxies.add(body);}
  @Post('proxies/bulk') proxyBulk(@Body() body:unknown){return this.proxies.bulk(body);}
+ @Post('proxies/:id/reset/preview') proxyResetPreview(@Param('id',uuid) id:string){return this.initialization.preview('proxies',id);}
+ @Post('proxies/:id/reset') proxyReset(@Param('id',uuid) id:string,@Body() body:unknown){return this.initialization.apply('proxies',id,body);}
  // R56: explicit admin re-qualification of one proxy (preview, then confirm).
  // R60: explicit capacity (1–5) and parallel-session policy of ONE proxy (preview, then confirm).
  @Post('proxies/:id/sharing/preview') proxySharingPreview(@Param('id',uuid) id:string,@Body() body:unknown){return this.sharing.preview(id,body);}
  @Post('proxies/:id/sharing') proxySharing(@Param('id',uuid) id:string,@Body() body:unknown){return this.sharing.apply(id,body);}
  @Post('proxies/:id/reuse/preview') proxyReusePreview(@Param('id',uuid) id:string,@Body() body:unknown){return this.proxyReuse.preview(id,body);}
  @Post('proxies/:id/reuse') proxyReuse_(@Param('id',uuid) id:string,@Body() body:unknown){return this.proxyReuse.apply(id,body);}
+ // R104: change the address of one proxy in place (measured from the host first; preview, then confirm).
+ @Post('proxies/:id/endpoint/preview') proxyEndpointPreview(@Param('id',uuid) id:string,@Body() body:unknown){return this.proxyEndpoint.preview(id,body);}
+ @Post('proxies/:id/endpoint') proxyEndpointApply(@Param('id',uuid) id:string,@Body() body:unknown){return this.proxyEndpoint.apply(id,body);}
  @Put('proxies/:id') proxyUpdate(@Param('id',uuid) id:string,@Body() body:unknown){return this.proxies.update(id,body);}
 
  @Get('hosts') hostList(){return this.hosts.list();}

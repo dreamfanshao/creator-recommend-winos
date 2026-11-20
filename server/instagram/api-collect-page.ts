@@ -65,7 +65,7 @@ const REELS_SRC=`async(a)=>{${COMMON}
  const s=await send('/graphql/query',{method:'POST',headers:h,body:b.toString()});if(s.fail)return s.fail;
  const j=await readJson(s.res);if(j.fail)return j.fail;const p=j.p;
  const r=restricted(p);if(r)return {ok:false,reason:'api_restricted',detail:r,ms:ms()};
- if(Array.isArray(p.errors)&&p.errors.length)return {ok:false,reason:'api_graphql_error',detail:String(p.errors.length),ms:ms()};
+ if(Array.isArray(p.errors)&&p.errors.length){const e0=isObj(p.errors[0])?p.errors[0]:{};return {ok:false,reason:'api_graphql_error',detail:String(p.errors.length)+' '+String(e0.message||e0.summary||e0.description||'').slice(0,160)+(e0.code!=null?' code='+e0.code:'')+(e0.severity?' '+e0.severity:''),ms:ms()};}
  const conn=isObj(p.data)?p.data[root]:null;if(!isObj(conn)||!Array.isArray(conn.edges))return {ok:false,reason:'api_shape_changed',ms:ms()};
  const pi=isObj(conn.page_info)?conn.page_info:{};const nodes=conn.edges.map(e=>isObj(e)?e.node:null).filter(isObj);
  const next=str(pi.end_cursor);

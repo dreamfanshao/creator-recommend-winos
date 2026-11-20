@@ -7,7 +7,7 @@ import {normalizeMedia,parseExploreGrid} from './collectors';
 import {isPreClickAbort} from './human';
 import {POST_ROOT,readPostRecord,serpItems,nativeWhitelist,type ContentItem,type WebWarmupDriver} from './warmup-driver';
 import type {WebCandidate} from './collectors';
-import {URLS} from './selectors';
+import {CLEAR_ALL,ICON,NOT_INTERESTED,svgLabels,URLS} from './selectors';
 import type {InstagramPage} from './web-page';
 import {cropScaled,decodePng,encodePng} from './tile-pixels';
 
@@ -34,7 +34,7 @@ export const TILE_BOXES_SCRIPT=`(() => {
   // R68: is the tile itself the topmost element at its centre (nothing laid over it)?
   const top=document.elementFromPoint(r.left+r.width/2,r.top+r.height/2);
   out.push({code:m[1],x:r.left,y:r.top,w:r.width,h:r.height,docTop:r.top+window.scrollY,alt:((img&&img.getAttribute('alt'))||'').slice(0,600),
-   pinned:!!a.querySelector('svg[aria-label*="Pinned" i], svg[aria-label*="pinned" i]'),onTop:!!top&&(top===a||a.contains(top))});
+   pinned:!!a.querySelector(${JSON.stringify(ICON.pinned.map(l=>`svg[aria-label*="${l}" i]`).join(', '))}),onTop:!!top&&(top===a||a.contains(top))});
  });
  return {tiles:out.slice(0,150),vw:window.innerWidth,vh:window.innerHeight,sx:window.scrollX,sy:window.scrollY};
 })()`;
@@ -282,11 +282,11 @@ export async function closeDialog(ig:InstagramPage,backTo:string):Promise<boolea
 export async function notInterested(ig:InstagramPage):Promise<'confirmed'|'clicked'|'unavailable'>{
  const page=ig.page;await ig.guard(false);
  const dialog=page.locator('[role="dialog"]:visible').filter({has:page.locator('article, video, img')}).last();
- const more=dialog.locator('svg[aria-label="More options"]').locator('xpath=ancestor::*[@role="button" or self::button][1]');
+ const more=dialog.locator(svgLabels(ICON.more)).locator('xpath=ancestor::*[@role="button" or self::button][1]');
  if(await more.count().catch(()=>0)!==1)return 'unavailable';
  try{await ig.human.click(more);}catch(e){if(!isPreClickAbort(e)||page.isClosed())throw e;return 'unavailable';}
  await ig.human.pause(700,1300);await ig.guard(false);
- const item=page.locator('[role="dialog"]:visible').getByRole('button',{name:/^Not interested$/i});
+ const item=page.locator('[role="dialog"]:visible').getByRole('button',{name:NOT_INTERESTED});
  if(await item.count().catch(()=>0)!==1){await page.keyboard.press('Escape').catch(()=>{});await ig.human.pause(300,600);return 'unavailable';}
  try{await ig.human.click(item);}catch(e){if(!isPreClickAbort(e)||page.isClosed())throw e;await page.keyboard.press('Escape').catch(()=>{});return 'unavailable';}
  await ig.human.pause(1200,2000);await ig.guard(false);
@@ -297,17 +297,17 @@ export async function notInterested(ig:InstagramPage):Promise<'confirmed'|'click
 /** Search panel → "Clear all" (+ its confirmation). Unverified selectors: anything not exactly found → skipped. */
 export async function clearRecentSearches(ig:InstagramPage):Promise<'cleared'|'nothing_to_clear'|'unavailable'>{
  const page=ig.page;await ig.guard(false);
- const search=page.locator('svg[aria-label="Search"]').locator('xpath=ancestor::*[self::a or @role="link" or @role="button"][1]').filter({visible:true});
+ const search=page.locator(svgLabels(ICON.search)).locator('xpath=ancestor::*[self::a or @role="link" or @role="button"][1]').filter({visible:true});
  if(await search.count().catch(()=>0)!==1)return 'unavailable';
  try{await ig.human.click(search);}catch(e){if(!isPreClickAbort(e)||page.isClosed())throw e;return 'unavailable';}
  await ig.human.pause(1200,2000);await ig.guard(false);
- const clear=page.getByRole('button',{name:/^Clear all$/i}).filter({visible:true});
+ const clear=page.getByRole('button',{name:CLEAR_ALL}).filter({visible:true});
  const n=await clear.count().catch(()=>0);
  let result:'cleared'|'nothing_to_clear'|'unavailable'=n===0?'nothing_to_clear':'unavailable';
  if(n===1){
   try{await ig.human.click(clear);}catch(e){if(!isPreClickAbort(e)||page.isClosed())throw e;}
   await ig.human.pause(800,1400);await ig.guard(false);
-  const confirm=page.locator('[role="dialog"]:visible').getByRole('button',{name:/^Clear all$/i});
+  const confirm=page.locator('[role="dialog"]:visible').getByRole('button',{name:CLEAR_ALL});
   if(await confirm.count().catch(()=>0)===1){try{await ig.human.click(confirm);result='cleared';}catch(e){if(!isPreClickAbort(e)||page.isClosed())throw e;}}
   await ig.human.pause(800,1400);
  }

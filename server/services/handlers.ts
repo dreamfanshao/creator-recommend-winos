@@ -138,24 +138,36 @@ export class WebJobHandlers implements JobHandlers{
   return {skipped:'auto_preflight',...(c.stop?{stop:c.stop}:{wait:reason,at:c.wait!.at?.toISOString()??null})};
  }
 
- /** Bind a proxy and create the BitBrowser profile whose proxy, timezone and language follow that proxy. */
+ /**
+  * Bind a proxy and create the BitBrowser profile whose proxy, timezone and language follow that proxy.
+  * R109 (user decision 2026-10-26: "新增ip或账号时都要新增窗口且随机指纹"): a never-logged-in account whose proxy was
+  * released (it still has a window, no proxy) is no longer rebound into its OLD window: it takes any free proxy and gets a
+  * NEW window (own random fingerprint, the account stored in it). The old window is closed when it is running and kept
+  * in BitBrowser (its id in the history); any failure before the new window exists releases the new binding again.
+  */
  private async provision(job:JobRow):Promise<JobResult>{
   let a=await this.store.account(job.account_id);
   const country=job.payload?.country??a.country??'US';
-  const rebind=!!a.bit_profile_id&&!a.proxy_id;
+  const replacing=!!a.bit_profile_id&&!a.proxy_id?a.bit_profile_id:null;
   // A logged-in account keeps its IP: changing it is a human decision, never an automatic rebind.
-  if(rebind&&a.ever_logged_in)throw new AppError('proxy_rebind_requires_review','已登录过的账号没有绑定代理：更换出口需人工确认，未自动绑定',409);
-  // The existing profile's fingerprint keeps its timezone/languages (only the proxy is rewritten), so a rebind may
-  // only take a proxy with the same timezone and locale; without a recorded identity it is not rebound at all.
-  if(rebind&&(!a.timezone||!a.locale))throw new AppError('profile_identity_unknown','原环境的时区/语言未记录，无法安全更换代理，未绑定',409);
+  if(replacing&&a.ever_logged_in)throw new AppError('proxy_rebind_requires_review','已登录过的账号没有绑定代理：更换出口需人工确认，未自动绑定',409);
   if(!a.proxy_id){
-   const bound=await this.store.tx(sql=>this.proxies.bind(a.id,country,sql,rebind?{timezone:a.timezone!,locale:a.locale!}:undefined));
-   if(!bound&&rebind)throw new AppError('no_matching_proxy',`缺少与原环境时区（${a.timezone}）和语言（${a.locale}）相同的空闲 ${country} 代理，未绑定`,409);
+   const bound=await this.store.tx(sql=>this.proxies.bind(a.id,country,sql));
    if(!bound)throw new AppError('no_free_proxy',`缺少空闲的 ${country} 住宅代理`,409);
    a=await this.store.account(a.id);
   }
-  if(rebind)return this.rebindProfileProxy(a);
-  if(a.bit_profile_id)return {profileId:a.bit_profile_id,reused:true};
+  if(a.bit_profile_id&&!replacing)return {profileId:a.bit_profile_id,reused:true};
+  try{return await this.createWindow(a,replacing);}
+  catch(e){
+   if(replacing)await this.store.tx(async sql=>{
+    await sql.query("UPDATE proxies SET account_id=NULL,status=CASE WHEN status='bound' THEN 'available' ELSE status END WHERE id=$1 AND account_id=$2",[a.proxy_id,a.id]);
+    await sql.query('UPDATE accounts SET proxy_id=NULL,updated_at=now() WHERE id=$1 AND proxy_id=$2',[a.id,a.proxy_id]);
+   });
+   throw e;
+  }
+ }
+ /** R109: a new window for the account's bound proxy (random fingerprint once, the account's credentials stored in it). */
+ private async createWindow(a:AccountRow,replacing:string|null):Promise<JobResult>{
   const hostId=a.host_id??await this.hosts.pickHost(),host=await this.store.hostRef(hostId),proxy=await this.store.proxy(a.proxy_id!),endpoint=await this.store.proxyEndpoint(a.proxy_id!);
   const bit=await this.hosts.cloudPc.api(host);
   // Pre-check from the host through the proxy; a country mismatch never gets bound to a profile.
@@ -164,42 +176,19 @@ export class WebJobHandlers implements JobHandlers{
    await this.proxies.markEgress(proxy.id,'egress_mismatch',`比特代理检测国家 ${check.country} ≠ ${proxy.country}`);
    throw new AppError('egress_mismatch','代理检测国家与登记国家不一致，未创建环境',409);
   }
-  const profileId=await bit.createProfile({name:`ig-${a.username.slice(0,3)}-${randomUUID().slice(0,6)}`,remark:'creator-recommend-winos',proxy:endpoint,timezone:proxy.timezone,locale:proxy.locale,coreVersion:config.bit.coreVersion,overrides:config.bit.fingerprintOverrides});
+  if(replacing&&!check?.ip)throw new AppError('proxy_check_required','换代理新建窗口前须从宿主测得新代理的出口 IP；检测失败，未新建窗口',409);
+  const creds=await this.store.accountCredentials(a.id);
+  const profileId=await bit.createProfile({name:`ig-${a.username.slice(0,3)}-${randomUUID().slice(0,6)}`,remark:'creator-recommend-winos',proxy:endpoint,timezone:proxy.timezone,locale:proxy.locale,coreVersion:config.bit.coreVersion,overrides:config.bit.fingerprintOverrides,
+   login:{userName:creds.username,password:creds.password,totpSecret:creds.totpSecret||null}});
+  if(replacing){
+   const oldHost=a.host_id?await this.store.hostRef(a.host_id):host;
+   try{if(await this.hosts.cloudPc.profileRunning(oldHost,replacing))await this.hosts.cloudPc.closeProfile(oldHost,replacing);}catch{log.warn('old_window_close_failed',{accountId:a.id});}
+   await this.store.query("INSERT INTO account_history(id,account_id,action,snapshot) VALUES($1,$2,'window_replaced_new_proxy',$3::jsonb)",[randomUUID(),a.id,JSON.stringify({oldProfileId:replacing,newProfileId:profileId,proxy_id:a.proxy_id})]);
+  }
   await this.store.query('UPDATE accounts SET host_id=$2,bit_profile_id=$3,profile_created_on=$4::date,updated_at=now() WHERE id=$1',[a.id,hostId,profileId,new Intl.DateTimeFormat('en-CA',{timeZone:proxy.timezone}).format(new Date())]);
   if(check?.ip)await this.store.query('UPDATE proxies SET exit_ip=coalesce(exit_ip,$2) WHERE id=$1',[proxy.id,check.ip]);
   if(a.status==='new')await this.store.setStatus(a.id,'provisioned','profile_created');
-  return {profileId,checkedCountry:check?.country??null};
- }
-
- /**
-  * An existing, never-logged-in profile whose proxy was released (e.g. a run stopped by hand) gets the newly bound
-  * proxy written into the SAME profile (one account ↔ one profile). Only the proxy fields change (no fingerprint edit);
-  * the bound proxy has the profile's timezone and locale (see provision). The new proxy's exit IP must be measured from the
-  * host first and is stored before the profile is touched, so the per-session egress check compares strictly against
-  * it (if the update did not take effect, the old exit is refused). Any failure releases the new binding again.
-  */
- private async rebindProfileProxy(a:AccountRow):Promise<JobResult>{
-  const proxyId=a.proxy_id!,profileId=a.bit_profile_id!;
-  try{
-   if(!a.host_id)throw new AppError('no_host','环境没有记录宿主，无法更换代理',409);
-   const host=await this.store.hostRef(a.host_id),proxy=await this.store.proxy(proxyId),endpoint=await this.store.proxyEndpoint(proxyId);
-   const bit=await this.hosts.cloudPc.api(host);
-   const check=await bit.checkProxy(endpoint).catch(()=>null);
-   if(check?.country&&check.country!==proxy.country){
-    await this.proxies.markEgress(proxy.id,'egress_mismatch',`比特代理检测国家 ${check.country} ≠ ${proxy.country}`);
-    throw new AppError('egress_mismatch','代理检测国家与登记国家不一致，未更换环境代理',409);
-   }
-   if(!check?.ip)throw new AppError('proxy_check_required','更换环境代理前须从宿主测得新代理的出口 IP；检测失败，未修改环境',409);
-   await this.store.query('UPDATE proxies SET exit_ip=coalesce(exit_ip,$2) WHERE id=$1',[proxy.id,check.ip]);
-   await bit.updateProxy(profileId,endpoint);
-   return {profileId,rebound:true,checkedCountry:check.country};
-  }catch(e){
-   await this.store.tx(async sql=>{
-    await sql.query("UPDATE proxies SET account_id=NULL,status=CASE WHEN status='bound' THEN 'available' ELSE status END WHERE id=$1 AND account_id=$2",[proxyId,a.id]);
-    await sql.query('UPDATE accounts SET proxy_id=NULL,updated_at=now() WHERE id=$1 AND proxy_id=$2',[a.id,proxyId]);
-   });
-   throw e;
-  }
+  return {profileId,checkedCountry:check?.country??null,...(replacing?{replacedProfile:true}:{})};
  }
 
  private async afterLogin(ctx:SessionContext):Promise<JobResult>{

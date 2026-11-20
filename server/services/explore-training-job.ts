@@ -3,8 +3,9 @@ import {requestApiPage,type ApiItem,type ApiSource} from '../instagram/api-colle
 import {AppError,type RestrictionCode} from '../core/errors';
 import {log} from '../core/logger';
 import {randomUUID} from 'node:crypto';
-import {ExploreScoring,ExploreTrainingIntelligence,type TileScore,type TrainingStyle} from '../ai/explore-training-intelligence';
+import {ExploreScoring,ExploreTrainingIntelligence,normalizeBrief,type TileScore,type TrainingStyle} from '../ai/explore-training-intelligence';
 import {QwenJsonError} from '../ai/qwen-json';
+import {BriefRefine} from '../ai/brief-refine';
 import {buildTileSheet,captureTiles,sampleExploreRound,clearRecentSearches,closeDialog,dialogPostTime,notInterested,openKeywordPage,openTagPage,openTile,profileSample,TILE_BOXES_SCRIPT,TrainingRecords,visitProfilePosts,waitTiles,watchMedia} from '../instagram/explore-training-page';
 import {followSeed,openSeedProfile,similarAccounts} from '../instagram/seed-actions';
 import {isNavTimeout,WebWarmupDriver} from '../instagram/warmup-driver';
@@ -12,7 +13,7 @@ import {URLS} from '../instagram/selectors';
 import {isTargetClosed} from '../infra/connection-watch';
 import {config} from '../config';
 import {dayIn} from '../core/util';
-import {runExploreTraining,TRAIN,trainingSucceeded,type ProfileSnapshot,type SampledTile,type TileJudgement,type TrainingPlan,type TrainingReport} from './explore-training';
+import {runExploreTraining,TRAIN,trainingSucceeded,type PoolSeed,type ProfileSnapshot,type SampledTile,type TileJudgement,type TrainingPlan,type TrainingReport} from './explore-training';
 import {COLLECT,runExploreCollect,type CollectReport,type CollectRow,type ObservedPost} from './explore-collect';
 import type {SessionContext} from './sessions';
 import type {AiService} from './ai.service';
@@ -22,7 +23,16 @@ export type TrainingPayload={seeds:string[];minutes:number;interactions:boolean;
  /** R64: full / short plan; the preset style of a short plan; extensions (tags/Reels/expansion); final measurements. */
  /** R87: this run already trained the account successfully — this session goes straight to the API collection. */
  skipTraining?:boolean;
- plan?:TrainingPlan;style?:TrainingStyle&{criteriaSupport?:{text:string;supportingSeeds:string[]}[]};extensions?:boolean;finalMeasurements?:number;
+ plan?:TrainingPlan;style?:TrainingStyle&{criteriaSupport?:{text:string;supportingSeeds:string[]}[];brief?:string;exclusions?:string[]};extensions?:boolean;finalMeasurements?:number;
+ /** R101: the run's one sentence — `style` is its style card (or this sentence's refined trained style); no seeds given */
+ brief?:string;
+ /** R102: the fast one-sentence plan, and the seed pool of the same sentence (accepted authors with their target posts). */
+ fast?:boolean;seedPool?:PoolSeed[];
+ /** R111: the similar-direct plan of the fast one-sentence training (TRAIN.similarDirect) */
+ similarDirect?:boolean;
+ /** R112: this session continues the dropped session `jobId` of the same training — its report, start and deadline;
+  *  `minutes` is then only what is left (the session limit). */
+ resume?:{jobId:string};
  /** R72 short plan: the one seed (and known exact post codes) to reinforce first — chosen by the run service. */
  reinforce?:{seed:string;codes:string[];source:string};
  /** R64: collect recommendations right after the training in the same session (target authors, minimum score, minutes). */
@@ -41,6 +51,8 @@ export const PROFILE_GRID_RETRY={pauseMs:3000,waitMs:25_000};
  * pause, open the profile again and wait longer, once; the reason is reported (no tiles / tiles without images / the
  * re-open failed).
  */
+/** R93: profile reads left for a training today — unlimited for a get-recommendations run (still counted), else the daily limit */
+export const trainingProfileReadsLeft=(recommend:boolean,usedToday:number)=>recommend?Number.MAX_SAFE_INTEGER:Math.max(0,config.verifyDailyProfileLimit-usedToday);
 export async function sampleWithRetry<T extends {image:string|null;posts:unknown[]}>(sample:(waitMs?:number)=>Promise<T>,reopen:()=>Promise<{ok:boolean;reason?:string}>,pause:()=>Promise<unknown>){
  const why=(x:T)=>x.image?null:x.posts.length?'no_tile_images':'no_tiles';
  let s=await sample();
@@ -65,7 +77,10 @@ export async function saveTrainingReport(store:Pick<Store,'query'>,jobId:string,
  */
 export async function runTrainingJob(ctx:SessionContext,job:{id:string;run_id:string|null;payload:TrainingPayload},deps:{store:Store;ai:AiService;cancelled:()=>Promise<boolean>}):Promise<TrainingJobResult>{
  const {store,ai,cancelled}=deps,a=ctx.account,ig=ctx.ig,p=job.payload;
- const startedAt=Date.now(),deadline=startedAt+p.minutes*60_000;
+ // R112: a continued session keeps the dropped session's start and deadline (the training's own minutes) and its report
+ const [prev]=p.resume?await store.query('SELECT report FROM training_reports WHERE job_id=$1',[p.resume.jobId]):[];
+ const prior=typeof prev?.report?.startedAt==='string'&&typeof prev.report.deadlineAt==='string'?prev.report as TrainingReport:null;
+ const startedAt=prior?Date.parse(prior.startedAt):Date.now(),deadline=prior?Date.parse(prior.deadlineAt):startedAt+p.minutes*60_000;
  // R64: the collection (if any) follows the training in the same session, up to this end; AI calls race the current end.
  const collectEnd=p.recommend?deadline+p.recommend.collectMinutes*60_000:deadline;
  let aiEnd=deadline;
@@ -113,16 +128,30 @@ export async function runTrainingJob(ctx:SessionContext,job:{id:string;run_id:st
  let training:TrainingReport;
  try{
   training=await runExploreTraining({
-   seeds:[...seeds],viewer:a.username,minutes:p.minutes,startedAt,deadline,now:Date.now,
-   plan:p.plan??'full',presetStyle:p.style,extensions:p.extensions===true,finalMeasurements:p.finalMeasurements,reinforce:p.reinforce,
+   seeds:[...seeds],viewer:a.username,minutes:prior?.minutes??p.minutes,startedAt,deadline,now:Date.now,
+   ...(prior?{resume:prior,resumeOf:p.resume!.jobId}:{}),
+   plan:p.plan??'full',presetStyle:p.style,extensions:p.extensions===true,finalMeasurements:p.finalMeasurements,reinforce:p.reinforce,brief:!!p.brief,
+   fast:!!p.brief&&p.fast===true,seedPool:p.seedPool,similarDirect:!!p.brief&&p.fast===true&&p.similarDirect===true,
+   // R111: the open profile's own grid (page order), pinned tiles out, newest first by the page's records when known
+   recentPosts:async(u,max)=>{
+    await records.settle();
+    const r=await ig.page.evaluate(TILE_BOXES_SCRIPT).catch(e=>{if(isTargetClosed(e))throw e;return null;}) as {tiles:{code:string;pinned:boolean}[]}|null;
+    const own=(r?.tiles??[]).filter(t=>!t.pinned).map((t,i)=>({code:t.code,i,at:records.byCode.get(t.code)?.username===u.toLowerCase()?records.byCode.get(t.code)!.takenAt:null}));
+    return own.sort((a,b)=>(b.at??0)-(a.at??0)||a.i-b.i).slice(0,max).map(t=>t.code);
+   },
+   // R103 (real 2026-10-25, runs created 08:52:53 / 08:53:16: web_profile_info answered 429 about 2 min into both trainings;
+   // every 429 ends the session as rate_limited, so both runs failed): authors are checked on their own profile page again
+   // — no profileApi here.
+   refineStyle:(style,list)=>ask(()=>new BriefRefine(client).refine(style,list)),
    openSeed:async u=>{const read=await openSeedProfile(ig,u.toLowerCase());if(read.status!=='ok')return false;await records.settle();return await waitTiles(ig)>0;},
    finalShot:async()=>{const b=await ig.page.screenshot({type:'jpeg',quality:60,timeout:15_000}).catch(e=>{if(isTargetClosed(e))throw e;return null;});return b?'data:image/jpeg;base64,'+b.toString('base64'):null;},
    interactionsAuthorised:p.interactions===true,lastLoginAt:a.last_login_at?Date.parse(a.last_login_at):null,
    guard:()=>ig.guard(),
-   // R64: today's interactions = system counters + actions really confirmed in same-day manual audit logs (the manual
-   // run happened; its actions use the same daily caps). Counters themselves are never changed.
-   dayCounts:async()=>{const t=await day(),m=await manualCountsToday(store,a.id,a.timezone??'UTC',ctx.today);return {follows:t.follows+m.follows,likes:t.likes+m.likes,saves:t.saves+m.saves};},
-   profileReadsLeft:async()=>Math.max(0,config.verifyDailyProfileLimit-(await day()).profile_reads),
+   // R110: no daily caps — today's counters are not read by the training any more (still counted below).
+   // R93 (user decision 2026-10-23: "获取推荐不受这个上限"): a get-recommendations training is not held by the daily profile
+   // read limit (real 2026-10-23, run e98d0133: the limit used up → no seed read in 3 trainings → the run failed); the reads
+   // are still counted. Every other mode keeps the limit.
+   profileReadsLeft:async()=>trainingProfileReadsLeft(!!p.recommend,(await day()).profile_reads),
    count:k=>store.bumpDay(a.id,ctx.today,k==='like'?{likes:1}:k==='save'?{saves:1}:k==='follow'?{follows:1}:{profile_reads:1}),
    measureExplore:async max=>{
     try{await ig.open('explore');}catch(e){if(!isNavTimeout(e))throw e;return [];}
@@ -172,16 +201,31 @@ export async function runTrainingJob(ctx:SessionContext,job:{id:string;run_id:st
   });
  }catch(e){
   // A failed / cancelled / restricted training is recorded as NOT trained (it never enables a short training later).
-  await recordTraining(store,{accountId:a.id,runId:job.run_id,jobId:job.id,kind:p.plan??'full',success:false,state:e instanceof AppError?e.code:'failed',seeds:[...seeds],style:null,startedAt,actions:{}});
+  await recordTraining(store,{accountId:a.id,runId:job.run_id,jobId:job.id,kind:p.plan??'full',success:false,state:e instanceof AppError?e.code:'failed',seeds:[...seeds],
+   // R101: a failed one-sentence training keeps its card as the style record (the account selection still sees which sentence it touched)
+   style:p.brief&&p.style?{...p.style,brief:normalizeBrief(p.brief)}:null,startedAt,actions:{}});
   records.detach();driver.detach();throw e;
  }
  const success=trainingSucceeded(training);
- await recordTraining(store,{accountId:a.id,runId:job.run_id,jobId:job.id,kind:training.plan,success,state:training.state,seeds:[...seeds],
-  style:training.style?{targetStyle:training.style.targetStyle,criteria:training.style.criteria,language:training.style.language,region:training.style.region,keywords:training.style.keywords,hashtags:training.style.hashtags,criteriaSupport:training.style.criteriaSupport}:null,
+ // R101: a one-sentence style is stored with its sentence (normalised: a later run of the same sentence trains short) and
+ // the refined keyword pool; its seeds are the accounts the search accepted (plus a reinforced history seed).
+ const pool=p.brief?training.keywordPool??null:null;
+ const used=p.brief?[...new Set([...seeds,...training.profiling.expandedSeeds])]:[...seeds];
+ await recordTraining(store,{accountId:a.id,runId:job.run_id,jobId:job.id,kind:training.plan,success,state:training.state,seeds:used,
+  style:training.style?{targetStyle:training.style.targetStyle,criteria:training.style.criteria,language:training.style.language,region:training.style.region,keywords:pool?.keywords??training.style.keywords,hashtags:pool?.hashtags??training.style.hashtags,criteriaSupport:training.style.criteriaSupport,
+   ...(p.brief?{brief:normalizeBrief(p.brief),exclusions:p.style?.exclusions??[]}:{})}:null,
   startedAt,actions:{follows:training.interactions.follows,likes:training.interactions.likes,saves:training.interactions.saves,videoFull:training.views.videoFull,videoPartial:training.views.videoPartial,
    seedsVisited:training.seedInjection.filter(x=>x.status==='visited').length,loopRounds:training.loop.length,newFollows:training.newFollows,
    // R72: which seed's own target posts were really viewed (exact codes) — a later short session can reinforce exactly those.
-   visitedSeeds:training.seedInjection.filter(x=>x.status==='visited'&&x.posts>0).map(x=>({username:x.username,codes:x.codes??[]})),viewsEffective:training.views.effective}});
+   visitedSeeds:training.seedInjection.filter(x=>x.status==='visited'&&x.posts>0).map(x=>({username:x.username,codes:x.codes??[]})),viewsEffective:training.views.effective,
+   ...(training.fast?{seedPool:training.seedTargets??[],apiChecks:training.apiChecks??0,cardRefined:training.cardRefined??null}:{}),
+   ...(p.brief?{searchOpened:training.tags.reduce((s,x)=>s+x.opened,0),keywordStats:training.tags.map(x=>({term:x.term,kind:x.kind,page:x.page,evaluated:x.evaluated,target:x.target,opened:x.opened,checked:x.checked??0,accepted:x.accepted??0}))}:{})}});
+ // R101 (default, open question to the user): the authors the keyword search accepted on their own grid are delivered too.
+ if(p.recommend&&p.brief&&job.run_id)for(const c of training.profiling.expansion.filter(x=>x.status==='accepted'))
+  await saveKeywordCandidate(store,job.run_id,a.id,c.username,c.reason).catch(e=>log.warn('keyword_candidate_save_failed',{error:String((e as Error)?.message??e).slice(0,120)}));
+ // R102: the seed-pool authors this training used (accepted by an earlier training of the same sentence) count the same way
+ if(p.recommend&&p.brief&&job.run_id&&training.fast)for(const u of training.profiling.expandedSeeds.filter(u=>!training.profiling.expansion.some(x=>x.username===u)))
+  await saveKeywordCandidate(store,job.run_id,a.id,u,'种子池：同一句需求之前的训练已核验通过').catch(e=>log.warn('keyword_candidate_save_failed',{error:String((e as Error)?.message??e).slice(0,120)}));
  await event(`探索训练${training.plan==='short'?'（短训）':'（完整训练）'}结束：${training.state}；${success?'记为已训练':'未记为已训练'}`,{training:{state:training.state,success,plan:training.plan}});
  let collect:CollectReport|null=null,apiCollect:ApiCollectReport|null=null;
  try{
@@ -221,6 +265,15 @@ async function collectThroughApi(ctx:SessionContext,o:{job:{id:string;run_id:str
   reloadTokens:o.via==='reels'?async()=>{await ig.goto(URLS.reels);}:undefined,
   event:o.event});
 }
+/**
+ * R101: an author the keyword search accepted on its own grid (9 recent posts); an author already in the run is kept.
+ * Stored in the delivery scope (source 'explore', like the API collection); score_evidence.via tells them apart.
+ */
+export async function saveKeywordCandidate(store:Pick<Store,'query'>,runId:string,accountId:string,username:string,reason:string){
+ await store.query(`INSERT INTO candidates(id,run_id,username,source,label,account_id,stage,verdict,reason,score,score_evidence)
+  VALUES($1,$2,$3,'explore','关键词搜索 · 主页核验通过',$4,'verified','accepted',$5,NULL,$6::jsonb) ON CONFLICT(run_id,username) DO NOTHING`,
+  [randomUUID(),runId,username.toLowerCase(),accountId,reason.slice(0,400),JSON.stringify({via:'keyword_search',outcome:'profile_checked',collectedAt:new Date().toISOString()})]);
+}
 /** R86: one collected author (no score); an author already in the run is kept as it is. */
 export async function saveApiCandidate(store:Pick<Store,'query'>,runId:string,accountId:string,via:ApiSource,it:ApiItem){
  const path=it.productType==='clips'||via==='reels'?'reel':'p';
@@ -254,10 +307,11 @@ export async function manualCountsToday(store:Pick<Store,'query'>,accountId:stri
 }
 
 /** R64: one row per training session (full / short) with its real outcome; only success=true enables a short training. */
+/** R94: no style (a seed-only training) is stored as SQL NULL, never as the JSON value null (which `style IS NOT NULL` took for a style) */
 export async function recordTraining(store:Pick<Store,'query'>,t:{accountId:string;runId:string|null;jobId:string;kind:TrainingPlan;success:boolean;state:string;seeds:string[];style:unknown;startedAt:number;actions:Record<string,unknown>}){
  await store.query(`INSERT INTO account_trainings(id,account_id,run_id,job_id,kind,success,state,seeds,style,minutes,actions,started_at,finished_at)
   VALUES($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb,$10,$11::jsonb,$12,now())`,
-  [randomUUID(),t.accountId,t.runId,t.jobId,t.kind,t.success,t.state.slice(0,60),JSON.stringify(t.seeds),JSON.stringify(t.style),Math.round((Date.now()-t.startedAt)/60_000),JSON.stringify(t.actions),new Date(t.startedAt).toISOString()]);
+  [randomUUID(),t.accountId,t.runId,t.jobId,t.kind,t.success,t.state.slice(0,60),JSON.stringify(t.seeds),t.style==null?null:JSON.stringify(t.style),Math.round((Date.now()-t.startedAt)/60_000),JSON.stringify(t.actions),new Date(t.startedAt).toISOString()]);
 }
 
 /**

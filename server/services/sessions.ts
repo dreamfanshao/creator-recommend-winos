@@ -6,7 +6,6 @@ import {describeEvidence,restrictionFromText,restrictionFromUrl} from '../instag
 import {closedTargetError,ConnectionWatch,isTargetClosed,type ConnectionDiag} from '../infra/connection-watch';
 import {log} from '../core/logger';
 import {dayIn} from '../core/util';
-import {cooldownUntil} from '../domain/schedule';
 import {IP_REVIEW_REASONS,NON_VERDICT_REASONS,TOTP_PENDING_REASONS} from '../domain/account-state';
 import type {CloudPcClient} from '../infra/cloud-pc-client';
 import {verifyEgress} from '../infra/egress';
@@ -54,7 +53,7 @@ const SESSION_KINDS:readonly SessionKind[]=['login','warmup','collect','verify',
 const CREDENTIAL_STATES=['logged_in','totp','incorrect_password','account_not_found','login_information_rejected','checkpoint','email_verification','phone_verification','suspended','pending'];
 export const JOB_STAGES:ReadonlySet<string>=new Set([
  'totp_resume','open_home','post_login','identity','login','identity_after_login',...SESSION_KINDS.map(k=>`body:${k}`),
- 'typing_credentials','submitting_credentials',...CREDENTIAL_STATES.map(s=>`credentials_${s}`),'typing_totp','submitting_totp','totp_cleared_unsubmitted',
+ 'typing_credentials','credentials_prefilled','submitting_credentials',...CREDENTIAL_STATES.map(s=>`credentials_${s}`),'typing_totp','submitting_totp','totp_cleared_unsubmitted',
 ]);
 export function jobStageCode(stage:string):string{return JOB_STAGES.has(stage)?stage:'unknown';}
 /**
@@ -244,6 +243,29 @@ export class SessionRunner{
 
  /** Logged out: restore our own cookie backup first; password login only for the first login or once per day. */
  private async recoverLogin(ig:InstagramPage,context:BrowserContext,account:AccountRow,options:SessionOptions,today:string,keep:{totpPage:boolean}):Promise<string>{
+  // R115 (user decision 2026-10-27: "能用cookie去登吗"): a never-logged-in account with a saved session can only hold the
+  // session imported from its supplier (our own backup is made after a login). It is logged in by restoring that session
+  // and the same identity check (viewer data / own profile id) — never a password or 2FA code, also not when it fails.
+  if(!account.ever_logged_in&&account.session_saved_at){
+   const [row]=await this.store.query('SELECT session_cipher FROM accounts WHERE id=$1',[account.id]);
+   let userId:string;
+   try{
+    if(!row?.session_cipher)throw new AppError('logged_out','没有导入的会话',409);
+    await restoreSession(context,this.store.vault.open<SessionBackup>(row.session_cipher));
+    await ig.goto(URLS.home);await ig.dismissKnownDialogs();
+    const prompt=await dismissSaveLoginInfo(ig);
+    if(prompt.state==='unresolved')await this.stopOnUnresolvedPrompt(account,today,prompt.reason,options,null);
+    userId=(await verifyOwnIdentity(ig,account.username)).userId;
+   }catch(e){
+    if(e instanceof RestrictionError||!(e instanceof AppError)||!['logged_out','identity_unverified','identity_mismatch'].includes(e.code))throw e;
+    if(options.runId)await this.store.event(options.runId,'login',`${account.username.slice(0,3)}***：导入的商家会话没能登录（${e.code}），已停止；未输入密码或验证码`,'warn',{accountId:account.id,jobId:options.jobId??null,stage:'imported_session_rejected',code:e.code});
+    throw new AppError('imported_session_rejected',`导入的商家会话没能登录（${e.code}）：cookie 可能已失效或不是这个账号；未输入密码或验证码`,409,{code:e.code});
+   }
+   await this.store.query("UPDATE accounts SET ever_logged_in=true,last_login_at=now(),warmup_started_on=coalesce(warmup_started_on,$2::date),login_hold=CASE WHEN login_hold LIKE 'explore_training:%' THEN login_hold ELSE NULL END WHERE id=$1",[account.id,today]);
+   await this.store.setStatus(account.id,'warming','supplier_session_ok');
+   log.info('imported_session_login',{accountId:account.id});
+   return userId;
+  }
   if(account.ever_logged_in){
    // Red line 3: an account never logs in from two profiles on the same day. A profile rebuilt today waits.
    if(account.profile_created_on===today&&account.last_login_at&&dayIn(account.timezone!,new Date(account.last_login_at))===today)throw new AppError('profile_new_today','该账号今天已在旧环境登录过，新环境明天再登录',409);
@@ -364,12 +386,13 @@ export class SessionRunner{
    throw new AppError(outcome.reason,message,409,{reason:outcome.reason,triage:'ip_network_review'});
   }
   if(!outcome.ok&&NON_VERDICT_REASONS.includes(outcome.reason)){
-   // No explicit verdict (unconfirmed result, local TOTP timing): keep account and proxy, cool down until tomorrow.
-   const until=cooldownUntil(account.timezone!,today).toISOString();
-   await this.store.setStatus(account.id,'cooling',outcome.reason,{cooldown_until:until,status_before_cooling:back});
+   // No explicit verdict (unconfirmed result, local TOTP timing): keep account and proxy. R98 (user decision 2026-10-23:
+   // "把这个今天不能登录的冷却去掉"): no cooling until tomorrow — the account keeps its usable status (the reason stays as
+   // evidence); a kept 2FA page is continued by the next first login (no password again).
+   await this.store.setStatus(account.id,back as any,outcome.reason,{cooldown_until:null,status_before_cooling:null});
    // R61: a 2FA recognition failure carries the page's redacted structure (evidence for a precise fix).
    const diag=outcome.diag?{diag:outcome.diag}:{};
-   if(options.runId)await this.store.event(options.runId,'login',`${account.username.slice(0,3)}***：${outcome.message}；不判为坏号，冷却到 ${until}${keep.totpPage?'；2FA 页面已保留，可显式“继续原 2FA”':''}`,'warn',{reason:outcome.reason,triage:'login_unconfirmed',totpPageKept:keep.totpPage,...diag});
+   if(options.runId)await this.store.event(options.runId,'login',`${account.username.slice(0,3)}***：${outcome.message}；不判为坏号，不冷却${keep.totpPage?'；2FA 页面已保留，下次首登直接接着这个页面（不重输密码）':''}`,'warn',{reason:outcome.reason,triage:'login_unconfirmed',totpPageKept:keep.totpPage,...diag});
    throw new AppError(outcome.reason,outcome.message,409,{reason:outcome.reason,totpPageKept:keep.totpPage,...diag});
   }
   if(!outcome.ok){

@@ -5,7 +5,14 @@ import {AppError} from '../core/errors';
 // Field names follow the public examples; milestone M1 verifies them against the installed client
 // with scripts/bit-probe.ts. If they differ, only this file changes.
 export type BitProxy={protocol:'socks5'|'http'|'https';host:string;port:number;username:string;password:string};
-export type BitProfileInput={name:string;remark:string;proxy:BitProxy;timezone:string;locale:string;coreVersion:string;overrides?:Record<string,unknown>};
+/** R109: the Instagram account the window is for — stored in the window's platform account (user name, password, 2FA key). */
+export type BitPlatformLogin={userName:string;password:string;totpSecret?:string|null};
+export type BitProfileInput={name:string;remark:string;proxy:BitProxy;timezone:string;locale:string;coreVersion:string;overrides?:Record<string,unknown>;login?:BitPlatformLogin};
+/** R109: the platform a window's account belongs to (BitBrowser opens it and keeps the account with it). */
+export const BIT_PLATFORM='https://www.instagram.com/';
+/** R113 (user decision 2026-10-27: "ip查询渠道选IP2Location"): the IP lookup service of every new window (the value the
+ *  installed client stores for that choice, observed on the host 2026-10-27; the other windows had 'DB-IP'). */
+export const BIT_IP_CHECK='ip2location';
 export type BitOpenReceipt={ws:string;http?:string;pid?:number;coreVersion?:string};
 export type BitProxyCheck={ip:string|null;country:string|null;timezone:string|null;raw:Record<string,unknown>};
 
@@ -24,6 +31,12 @@ export function forwardedCdp(raw:string,localPort:number){return `ws://127.0.0.1
 export function profilePayload(input:BitProfileInput){
  return {
   name:input.name.slice(0,50),remark:input.remark.slice(0,200),
+  // R109 (user decision 2026-10-26: "创建指纹浏览器把ins的账号密码都填上，以及2fa"): the window's platform account.
+  ...(input.login?{platform:BIT_PLATFORM,userName:input.login.userName,password:input.login.password,...(input.login.totpSecret?{faSecretKey:input.login.totpSecret}:{})}:{}),
+  // R109 ("新增ip或账号时都要新增窗口且随机指纹"): every new window gets its own random fingerprint once, at creation
+  // (observed on the host 2026-10-26: the API windows already had isRandomFinger=true and distinct values); it is not
+  // re-randomized at each launch (randomFingerprint stays false), so the account keeps one device.
+  isRandomFinger:true,randomFingerprint:false,ipCheckService:BIT_IP_CHECK,
   proxyMethod:2,proxyType:input.proxy.protocol,host:input.proxy.host,port:String(input.proxy.port),proxyUserName:input.proxy.username,proxyPassword:input.proxy.password,
   browserFingerPrint:{
    coreVersion:input.coreVersion,ostype:'PC',os:'Win32',

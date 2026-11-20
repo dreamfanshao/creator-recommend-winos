@@ -5,6 +5,8 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {runExploreTraining,trainingSucceeded,type MediaWatch,type ProfileSnapshot,type SampledTile,type TrainingDeps} from '../server/services/explore-training';
 import {compatibleSeeds} from '../server/services/explore-training.service';
+import {trainingProfileReadsLeft} from '../server/services/explore-training-job';
+import {config} from '../server/config';
 import {ExploreScoring,type StyleSynthesis} from '../server/ai/explore-training-intelligence';
 
 const SEEDS=['redhongyi','feigiap','ronnaldong','lyn_hui','sheenaliam'];
@@ -59,10 +61,9 @@ test('full plan = the manually verified flow: baseline → profiles → follow s
  const seedOpened=log.opened.filter(c=>c.includes('_p'));
  assert.ok(seedOpened.every(c=>/_p[369]$/.test(c)),seedOpened.join());
  for(const u of SEEDS)assert.ok(seedOpened.filter(c=>c.startsWith(u+'_')).length<=2);
- // Spread: at most one save and one like per seed (budget: saves 4, likes 3 in total, rest carried to Explore).
- for(const u of SEEDS){assert.ok(log.saves.filter(c=>c.startsWith(u+'_')).length<=1);assert.ok(log.likes.filter(c=>c.startsWith(u+'_')).length<=1);}
- assert.ok(log.saves.length<=4&&log.likes.length<=3);
- assert.equal(new Set(log.saves.filter(c=>c.includes('_p')).map(c=>c.split('_p')[0])).size,log.saves.filter(c=>c.includes('_p')).length,'saves on different seeds');
+ // R110: no budget — every opened target post of a seed is saved and liked
+ assert.deepEqual(log.saves.filter(c=>c.includes('_p')).sort(),seedOpened.slice().sort());
+ assert.deepEqual(log.likes.filter(c=>c.includes('_p')).sort(),seedOpened.slice().sort());
  assert.equal(log.shots,1);assert.ok(r.finalExplore?.shot);assert.equal(r.final.length,1);
  assert.equal(r.conclusion,'样本不足','one final sample is not the strategy\'s three-measurement mean');
  assert.equal(trainingSucceeded(r),true);
@@ -122,12 +123,11 @@ test('score validation on the real parser: only integer 0–100 counts; missing 
  assert.equal(r.scores[5].invalid,'missing');assert.equal(r.scores[4].invalid,'missing','duplicated index');
 });
 
-test('today already has the manual run\'s 5 likes / 6 saves / 4 follows: no like or save at all, at most 1 follow — the training itself (viewing, Explore) still runs and counts',async()=>{
+test('R110: today\'s earlier 5 likes / 6 saves / 4 follows no longer hold the training back — it saves, likes and follows as usual',async()=>{
  const {d,log}=fake({day:{follows:4,likes:5,saves:6}});
  const r=await runExploreTraining(d);
- assert.deepEqual({likes:log.likes.length,saves:log.saves.length},{likes:0,saves:0});
- assert.ok(log.follows.length<=1,`follows ${log.follows}`);
- assert.deepEqual({likes:r.interactions.caps.likes,saves:r.interactions.caps.saves,follows:r.interactions.caps.follows},{likes:0,saves:0,follows:1});
+ assert.ok(log.likes.length>3&&log.saves.length>4,`likes ${log.likes.length} saves ${log.saves.length}`);
+ assert.deepEqual(log.follows,['redhongyi','feigiap','ronnaldong','sheenaliam']);
  assert.ok(r.seedInjection.some(x=>x.status==='visited'&&x.posts>0),'seed target posts still really viewed');
  assert.ok(r.loop.length>=1);assert.equal(trainingSucceeded(r),true);
 });
@@ -192,4 +192,16 @@ test('R92: a navigation error on one seed skips that seed (the training goes on 
  const other=fake();other.d.visitPosts=async()=>{throw new Error('unexpected bug');};
  const r3=await runExploreTraining(other.d).catch(e=>e);
  assert.ok(r3 instanceof Error||r3.state==='failed','a non-navigation error still stops the training');
+});
+
+test('R93: a get-recommendations training is not held by the daily profile read limit (other modes keep it); with the limit used up the seeds are still read',async()=>{
+ assert.equal(trainingProfileReadsLeft(false,config.verifyDailyProfileLimit),0);
+ assert.equal(trainingProfileReadsLeft(false,config.verifyDailyProfileLimit-3),3);
+ assert.ok(trainingProfileReadsLeft(true,config.verifyDailyProfileLimit+40)>1000);
+ const used=fake();used.d.profileReadsLeft=async()=>trainingProfileReadsLeft(false,config.verifyDailyProfileLimit);
+ const r0=await runExploreTraining(used.d);
+ assert.ok(r0.profiling.seeds.every(x=>x.reason==='profile_read_budget'),'other modes: nothing read (as run e98d0133)');assert.equal(trainingSucceeded(r0),false);
+ const rec=fake();rec.d.profileReadsLeft=async()=>trainingProfileReadsLeft(true,config.verifyDailyProfileLimit);
+ const r1=await runExploreTraining(rec.d);
+ assert.ok(rec.log.profiles>0&&r1.seedInjection.some(x=>x.posts>0));assert.equal(trainingSucceeded(r1),true);
 });

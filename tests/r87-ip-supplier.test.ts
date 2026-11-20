@@ -66,7 +66,7 @@ test('no free slot → ONE order (quantity 1, the configured product / location 
  sup.ready=true;await w.ip.reconcile();
  const [p]=await w.store.query('SELECT label,protocol,country,timezone,locale,exit_ip,status,share_limit,parallel_sessions,expires_at FROM proxies');
  assert.deepEqual({protocol:p.protocol,country:p.country,tz:p.timezone,locale:p.locale,exit:p.exit_ip,status:p.status,share:p.share_limit,parallel:p.parallel_sessions},
-  {protocol:'socks5',country:'US',tz:LA,locale:'en-US',exit:'45.1.2.3',status:'available',share:5,parallel:true});
+  {protocol:'socks5',country:'US',tz:LA,locale:'en-US',exit:'45.1.2.3',status:'available',share:6,parallel:true});
  assert.ok(p.expires_at);assert.match(p.label,/OnesProxy .*TO_TEST_1/);
  const [o]=await w.store.query('SELECT state,proxy_ids FROM proxy_orders');assert.equal(o.state,'fulfilled');assert.equal(o.proxy_ids.length,1);
  await w.ip.reconcile();assert.equal((await w.store.query('SELECT count(*)::int AS n FROM proxies'))[0].n,1,'imported once');

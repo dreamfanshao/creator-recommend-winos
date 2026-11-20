@@ -1,11 +1,16 @@
 import React,{useCallback,useEffect,useRef,useState} from 'react';
 import {createRoot} from 'react-dom/client';
-import {Alert,App as AntApp,Badge,Button,Card,Checkbox,Col,ConfigProvider,Descriptions,Drawer,Form,Input,InputNumber,Layout,Menu,message,Modal,Popconfirm,Radio,Row,Select,Space,Statistic,Switch,Table,Tag,Timeline,Typography} from 'antd';
+import {Alert,App as AntApp,Badge,Button,Card,Checkbox,Col,ConfigProvider,Descriptions,Drawer,Form,Input,InputNumber,message,Modal,Popconfirm,Radio,Row,Select,Space,Statistic,Switch,Table,Tabs,Tag,Timeline,Typography} from 'antd';
 import zhCN from 'antd/locale/zh_CN';
+import {ArrowDownOutlined,ArrowUpOutlined,DatabaseOutlined,DownloadOutlined,HolderOutlined,LogoutOutlined,PlayCircleOutlined,ReloadOutlined,SyncOutlined,ThunderboltOutlined} from '@ant-design/icons';
 import {api,accountStates,fmt,runStates} from './api';
 import {hostFormValues,hostPayload,procurementFormValues,procurementPayload,proxyBulkPayload} from './forms';
+import {authorsOf,buildSqlFiles,download,explainSql,idsOf,linkOf,loadMap,mergeAuthors,readTable,saveMap,writeXlsx,type Author} from './idcheck';
 
-const {Header,Content,Sider}=Layout;const {Text,Paragraph}=Typography;
+import {BatchOverview,BatchQueue,BatchSetup,batchSize,type BatchAction,type BatchView} from './grow-batch';
+import './console.css';
+
+const {Text,Paragraph}=Typography;
 type Any=Record<string,any>;
 /**
  * Loads `path` (null = nothing to load, no request). R41: the data always belongs to the CURRENT path — what was loaded
@@ -40,35 +45,84 @@ const feedback:{message:AppApi['message'];modal:AppApi['modal']}={message:messag
 function FeedbackBridge(){const app=AntApp.useApp();feedback.message=app.message;feedback.modal=app.modal;return null;}
 const run=async(fn:()=>Promise<any>,ok='已完成')=>{try{const r=await fn();feedback.message.success(ok);return r;}catch(e:any){feedback.message.error(e.message);}};
 
+function Brand(){
+ return <div className="console-brand"><span className="console-brand-mark"><ThunderboltOutlined aria-hidden/></span><span>Creator WinOS</span></div>;
+}
 function Login({onDone}:{onDone:()=>void}){
- return <Row justify="center" style={{marginTop:120}}><Card title="Creator Recommend WinOS 管理台" style={{width:360}}>
-  <Form layout="vertical" onFinish={async v=>{if(await run(()=>api('/login','POST',v),'登录成功'))onDone();}}>
-   <Form.Item name="username" label="用户名" initialValue="admin"><Input/></Form.Item>
-   <Form.Item name="password" label="密码"><Input.Password/></Form.Item>
-   <Button type="primary" htmlType="submit" block>登录</Button></Form></Card></Row>;
+ const [submitting,setSubmitting]=useState(false);
+ return <main className="login-screen"><section className="login-panel">
+  <Brand/><h1>登录管理台</h1>
+  <Form layout="vertical" onFinish={async values=>{
+   setSubmitting(true);
+   try{if(await run(()=>api('/login','POST',values),'登录成功'))onDone();}
+   finally{setSubmitting(false);}
+  }}>
+   <Form.Item name="username" label="用户名" initialValue="admin" rules={[{required:true,message:'请输入用户名'}]}><Input autoComplete="username" size="large"/></Form.Item>
+   <Form.Item name="password" label="密码" rules={[{required:true,message:'请输入密码'}]}><Input.Password autoComplete="current-password" size="large"/></Form.Item>
+   <Button type="primary" htmlType="submit" size="large" loading={submitting} block>登录</Button>
+  </Form>
+ </section></main>;
 }
 
 /** 一键开启全流程: the UI entry of the same Run object the external API creates. */
+/** R101: the style card of a one-sentence request, editable before the run is created (sent as styleCard). */
+type StyleCard={targetStyle:string;criteria:string[];exclusions:string[];language:string;region:string;keywords:string[];hashtags:string[]};
+const lines=(v:string)=>v.split('\n').map(x=>x.trim()).filter(Boolean);
+function StyleCardEditor({card,onChange}:{card:StyleCard;onChange:(c:StyleCard)=>void}){
+ const set=(k:keyof StyleCard,v:any)=>onChange({...card,[k]:v});
+ return <Card size="small" title="风格卡（可修改；创建任务时按这张卡训练）" style={{marginBottom:12}}>
+  <Space direction="vertical" style={{width:'100%'}}>
+   <Input addonBefore="目标风格" value={card.targetStyle} onChange={e=>set('targetStyle',e.target.value)}/>
+   <Space wrap><Input addonBefore="国家/地区" style={{width:260}} value={card.region} onChange={e=>set('region',e.target.value)}/><Input addonBefore="语言" style={{width:240}} value={card.language} onChange={e=>set('language',e.target.value)}/></Space>
+   <Text type="secondary">判定标准（每行一条，2–5 条，只写内容；第一条是主要内容）</Text>
+   <Input.TextArea rows={3} value={card.criteria.join('\n')} onChange={e=>set('criteria',lines(e.target.value))}/>
+   <Text type="secondary">排除（每行一条，可空）</Text>
+   <Input.TextArea rows={2} value={card.exclusions.join('\n')} onChange={e=>set('exclusions',lines(e.target.value))}/>
+   <Text type="secondary">搜索关键词（目标国家的语言，3–12 个）</Text>
+   <Select mode="tags" style={{width:'100%'}} value={card.keywords} onChange={v=>set('keywords',v)} tokenSeparators={[',','，']}/>
+   <Text type="secondary">标签（只能是英文字母、数字、下划线，不带 #，最多 12 个）</Text>
+   <Select mode="tags" style={{width:'100%'}} value={card.hashtags} onChange={v=>set('hashtags',v.map((t:string)=>t.replace(/^#+/,'')))} tokenSeparators={[',','，',' ']}/>
+  </Space></Card>;
+}
+
 function OneClick({onCreated}:{onCreated:(id:string)=>void}){
  const [form]=Form.useForm();
  // The summary follows the selected mode (the card header sits outside the form, so it watches the field).
  const mode=Form.useWatch('mode',form)??'explore';
+ const requestText=Form.useWatch('request',form)??'',seedText=Form.useWatch('seeds',form)??'';
+ // R101: a card belongs to the sentence it was made from; editing the sentence drops it (it is made again at creation).
+ const [card,setCard]=useState<{for:string;card:StyleCard}|null>(null);
+ const [carding,setCarding]=useState(false);
+ const oneSentence=mode==='explore'&&!String(seedText).trim();
+ const liveCard=oneSentence&&card&&card.for===String(requestText).trim()?card.card:null;
+ const makeCard=async()=>{
+  const text=String(form.getFieldValue('request')??'').trim();
+  if(text.length<3){feedback.message.error('请先写一句话需求（风格 + 国家）');return;}
+  setCarding(true);
+  try{const r=await run(()=>api('/explore-training/preview','POST',{request:text,account:{mode:'auto'},recommend:{target:form.getFieldValue('target')||20,via:form.getFieldValue('via')??'explore'}}),'风格卡已生成');
+   const c=r?.plan?.styleCard;if(c)setCard({for:text,card:{targetStyle:c.targetStyle,criteria:c.criteria,exclusions:c.exclusions??[],language:c.language,region:c.region,keywords:c.keywords,hashtags:c.hashtags??[]}});}
+  finally{setCarding(false);}
+ };
  return <Card title="一键开启全流程" extra={<Text type="secondary">{mode==='explore'
-  ?'训练账号（没号自动买）→ Explore / Reels 接口获取博主（不过滤）→ 到人数或时长即停'
+  ?'一句话（风格 + 国家）或参考博主 → 训练账号（没号自动买）→ Explore / Reels 接口获取博主（不过滤）→ 到人数或时长即停'
   :'没有账号自动买号 → 建环境 → 首登 → 养号 → 获取推荐 → 过滤核验（旧流程）'}</Text>}>
   <Form form={form} layout="vertical" initialValues={{target:20,accountsPerRun:1,skipWarmup:false,mode:'explore',quickInteractions:false,interactions:true,via:'explore'}} onFinish={async v=>{
    // R86: get recommendations needs a stop condition — a count, a time in minutes, or both (first reached wins)
    if(v.mode==='explore'&&!v.target&&!v.minutes){feedback.message.error('请至少填写“获取人数”或“获取时长（分钟）”其中一项');return;}
    const seeds=String(v.seeds??'').split(/\s+/).filter(Boolean);
+   // R101: no seeds = the one-sentence mode (the sentence names style + country)
+   if(v.mode==='explore'&&seeds.length===1){feedback.message.error('参考博主至少 2 个；不填参考博主则按一句话需求训练');return;}
+   if(v.mode==='explore'&&!seeds.length&&String(v.request??'').trim().length<3){feedback.message.error('请写一句话需求（风格 + 国家），或填写 2–10 个参考博主');return;}
    const body=v.mode==='explore'
-    ?{request:v.request??'',target:v.target||null,...(v.minutes?{minutes:v.minutes}:{}),via:v.via??'explore',seeds,mode:'explore',interactions:!!v.interactions}
+    ?{request:v.request??'',target:v.target||null,...(v.minutes?{minutes:v.minutes}:{}),via:v.via??'explore',seeds,mode:'explore',interactions:!!v.interactions,...(!seeds.length&&liveCard?{styleCard:liveCard}:{})}
     :{request:v.request??'',country:v.country||undefined,target:v.target,accountsPerRun:v.accountsPerRun,seeds,skipWarmup:v.mode==='quick'?false:v.skipWarmup,mode:v.mode,quickInteractions:v.mode==='quick'&&!!v.quickInteractions,reuseSeedsFrom:v.reuseSeedsFrom?.trim()||undefined};
    const r=await run(()=>api('/runs','POST',body),'任务已创建');
-   if(r){form.resetFields(['request','seeds']);onCreated(r.id);}
+   if(r){form.resetFields(['request','seeds']);setCard(null);onCreated(r.id);}
   }}>
-   <Form.Item name="request" label="需求描述" rules={[{max:2000}]}><Input.TextArea rows={2} placeholder="例：找 20 个美国做手机和数码测评的个人博主，不要品牌官方号"/></Form.Item>
-   <Form.Item noStyle shouldUpdate={(a,b)=>a.mode!==b.mode}>{({getFieldValue})=><Form.Item name="seeds" label={getFieldValue('mode')==='explore'?'参考博主主页（必填，2–10 个，空格或换行分隔）':'参考主页（可选，2–10 个，空格或换行分隔）'}
-    rules={getFieldValue('mode')==='explore'?[{required:true,message:'请填写至少 2 个参考博主主页'}]:[]}><Input.TextArea rows={2} placeholder="https://www.instagram.com/xxx/"/></Form.Item>}</Form.Item>
+   <Form.Item name="request" label="需求描述" extra={mode==='explore'?'一句话写清风格和国家；不填参考博主时按这句话训练':undefined} rules={[{max:2000}]}><Input.TextArea rows={2} placeholder={mode==='explore'?'例：韩国的猫狗宠物博主，以日常萌宠视频为主，不要宠物店和品牌号':'例：找 20 个美国做手机和数码测评的个人博主，不要品牌官方号'}/></Form.Item>
+   {oneSentence&&<Space style={{marginBottom:12}}><Button loading={carding} onClick={makeCard}>生成风格卡（预览）</Button><Text type="secondary">{liveCard?'创建任务时使用下面这张风格卡':'不预览也可以：创建任务时自动生成'}</Text></Space>}
+   {liveCard&&<StyleCardEditor card={liveCard} onChange={c=>setCard({for:card!.for,card:c})}/>}
+   <Form.Item noStyle shouldUpdate={(a,b)=>a.mode!==b.mode}>{({getFieldValue})=><Form.Item name="seeds" label={getFieldValue('mode')==='explore'?'参考博主主页（可选，2–10 个，空格或换行分隔；填了就按种子训练，不填就按一句话训练）':'参考主页（可选，2–10 个，空格或换行分隔）'}><Input.TextArea rows={2} placeholder="https://www.instagram.com/xxx/"/></Form.Item>}</Form.Item>
    <Space wrap>
     <Form.Item noStyle shouldUpdate={(a,b)=>a.mode!==b.mode}>{({getFieldValue})=>getFieldValue('mode')!=='explore'&&<Form.Item name="country" label="国家"><Select style={{width:110}} options={['US','GB','CA','AU','DE','FR','JP','KR','SG','BR','MX'].map(c=>({value:c,label:c}))} allowClear/></Form.Item>}</Form.Item>
     <Form.Item noStyle shouldUpdate={(a,b)=>a.mode!==b.mode}>{({getFieldValue})=>getFieldValue('mode')==='explore'
@@ -86,7 +140,7 @@ function OneClick({onCreated}:{onCreated:(id:string)=>void}){
       :getFieldValue('mode')==='quick'?`首轮定向会话（约 50 分钟，只训练一次）；之后自动只读续采（核验、补判、全新 Explore 采集），受每日采集会话、主页核验与宿主打开次数等既有额度限制，按额度持续到目标，可能需要多天`:undefined}>
      <Select style={{width:340}} options={[{value:'explore',label:'获取推荐：训练 + 接口获取（推荐）'},{value:'long',label:'长周期养号（7 天，旧流程）'},{value:'quick',label:'快速定向+自动续采（旧流程）'}]}/></Form.Item>}</Form.Item>
     <Form.Item noStyle shouldUpdate={(a,b)=>a.mode!==b.mode}>{({getFieldValue})=>getFieldValue('mode')==='explore'
-     ?<Form.Item name="interactions" label="训练时允许关注/收藏/点赞（按每日上限：关注≤5、收藏≤4、点赞≤3）" valuePropName="checked"><Switch/></Form.Item>
+     ?<Form.Item name="interactions" label="训练时允许关注/收藏/点赞/不感兴趣（不设数量上限）" valuePropName="checked"><Switch/></Form.Item>
      :getFieldValue('mode')==='quick'
      ?<Form.Item name="quickInteractions" label="授权互动：仅参考博主关注≤5、点赞≤3、收藏≤4" valuePropName="checked"><Switch/></Form.Item>
      :<Form.Item name="skipWarmup" label="跳过养号（仅测试）" valuePropName="checked"><Switch/></Form.Item>}</Form.Item>
@@ -400,6 +454,24 @@ function EgressRecheck({account,onDone}:{account:Any;onDone:()=>void}){
  </>;
 }
 
+function InitializeResource({kind,id,onDone}:{kind:'accounts'|'proxies';id:string;onDone:()=>void}){
+ const [open,setOpen]=useState(false),[preview,setPreview]=useState<Any|null>(null),[busy,setBusy]=useState(false);
+ const label=kind==='accounts'?'账号':'代理';
+ return <>
+  <Button size="small" onClick={async()=>{setOpen(true);setPreview(null);setPreview(await run(()=>api(`/${kind}/${id}/reset/preview`,'POST'),'')??null);}}>重置</Button>
+  <Modal open={open} title={`重置${label}`} onCancel={()=>{if(!busy)setOpen(false);}} confirmLoading={busy}
+   okText="确认重置" okButtonProps={{disabled:!preview?.ok}} onOk={async()=>{
+    setBusy(true);try{if(await run(()=>api(`/${kind}/${id}/reset`,'POST',{confirm:true}),'已重置')){setOpen(false);onDone();}}finally{setBusy(false);}
+   }}>
+   {!preview?<Text>正在检查账号与任务状态…</Text>:<Space direction="vertical" style={{width:'100%'}}>
+    {!preview.ok&&<Alert type="error" showIcon message="当前不能重置" description={preview.failures.join('；')}/>}
+    <Text>涉及账号：{preview.accounts.map((a:Any)=>a.username).join('、')||'无'}</Text>
+    <ul>{preview.consequences.map((c:string)=><li key={c}>{c}</li>)}</ul>
+   </Space>}
+  </Modal>
+ </>;
+}
+
 function Accounts(){
  const {data,reload}=useLoad<Any[]>('/accounts',[],15000);const [importing,setImporting]=useState(false);const [days,setDays]=useState<Any|null>(null);
  const act=(id:string,a:string,ok:string)=>run(()=>api(`/accounts/${id}/${a}`,'POST'),ok).then(reload);
@@ -412,10 +484,12 @@ function Accounts(){
    {title:'代理',render:(_:any,r:Any)=>r.proxy_ref?`${r.proxy_label||r.proxy_exit_ip||`代理 ${String(r.proxy_ref).slice(0,8)}`}`:'—'},
    {title:'操作',render:(_:any,r:Any)=><Space wrap size={4}>
     <Button size="small" onClick={async()=>setDays(await api(`/accounts/${r.id}/activity`))}>日志</Button>
+    <AccountEdit account={r} onDone={reload}/>
+    <InitializeResource kind="accounts" id={r.id} onDone={reload}/>
     {r.status==='new'&&<Button size="small" onClick={()=>act(r.id,'provision','已排队建环境')}>建环境</Button>}
     {['provisioned','warming','ready'].includes(r.status)&&<Button size="small" onClick={()=>act(r.id,'login','已排队登录')}>登录</Button>}
     {r.status==='logging_in'&&!r.ever_logged_in&&<Popconfirm title="仅当从未提交过密码/验证码、无待续 2FA、无进行中任务、今天未受限时恢复为“待首登”；不会提交密码" onConfirm={()=>act(r.id,'recover_first_login','已恢复为待首登')}><Button size="small">恢复待首登</Button></Popconfirm>}
-    {r.status==='cooling'&&<Button size="small" onClick={()=>act(r.id,'clear_cooldown','已解除冷却')}>解除冷却</Button>}
+    {(r.status==='cooling'||r.rate_limited_today)&&<Button size="small" onClick={()=>act(r.id,'clear_cooldown','已解除限制，可继续任务')}>{r.rate_limited_today?'解除限流':'解除冷却'}</Button>}
     {r.status==='ip_network_review'&&<Button size="small" onClick={()=>act(r.id,'release_review','已结束排查')}>排查完成</Button>}
     {r.status==='proxy_lost'&&r.status_reason!=='egress_unverified'&&<Popconfirm title="确认代理出口已恢复？" onConfirm={()=>act(r.id,'restore_proxy','已恢复')}><Button size="small">恢复</Button></Popconfirm>}
     {r.status==='proxy_lost'&&r.status_reason==='egress_unverified'&&<EgressRecheck account={r} onDone={reload}/>}
@@ -425,7 +499,7 @@ function Accounts(){
    </Space>}]}/>
   <Modal open={importing} title="手动导入账号" footer={null} onCancel={()=>setImporting(false)} destroyOnHidden>
    <Alert type="info" showIcon style={{marginBottom:12}} message="每行 用户名:密码:2FA密钥。不接受 sessionid / Cookie（旧网页架构遗留的会话不导入）。"/>
-   <Form layout="vertical" onFinish={async v=>{const r=await run(()=>api('/accounts/import','POST',{lines:v.lines,...(v.registrationCountry?{registrationCountry:v.registrationCountry}:{})}),'已导入');if(r){feedback.message.info(`新增 ${r.added}，跳过 ${r.skipped}`);setImporting(false);reload();}}}>
+   <Form layout="vertical" onFinish={async v=>{const r=await run(()=>api('/accounts/import','POST',{lines:v.lines,...(v.registrationCountry?{registrationCountry:v.registrationCountry}:{})}),'已导入');if(r){feedback.message.info(`新增 ${r.added}，跳过 ${r.skipped}${r.existing?.length?`（已存在：${r.existing.map((x:Any)=>`${x.username} ${x.status}${x.reason?`/${x.reason}`:''}`).join('、')}）`:''}`,8);setImporting(false);reload();}}}>
     <Form.Item name="lines" rules={[{required:true}]}><Input.TextArea rows={6}/></Form.Item>
     <Form.Item name="registrationCountry" label="注册国家（商家确认，可空）"><Input placeholder="US"/></Form.Item>
     <Button type="primary" htmlType="submit">导入</Button></Form></Modal>
@@ -445,6 +519,61 @@ function Accounts(){
  </Card>;
 }
 
+/** R104: "host:port:user:pass" or "scheme://user:pass@host:port" → fields (the protocol of a bare line comes from the form). */
+function proxyFields(line:string,protocol:string){
+ const s=line.trim(),u=/^(socks5h?|https?):\/\/(?:([^:@\s]*):([^@\s]*)@)?([^:\s/@]+):(\d{1,5})\/?$/i.exec(s);
+ if(u)return {protocol:u[1].toLowerCase().replace('socks5h','socks5'),host:u[4],port:Number(u[5]),username:decodeURIComponent(u[2]??''),password:decodeURIComponent(u[3]??'')};
+ const x=s.split(':');
+ if(x.length!==2&&x.length!==4)return null;
+ return {protocol,host:x[0],port:Number(x[1]),username:x[2]??'',password:x[3]??''};
+}
+/** R104: change the address of ONE proxy in place (measured from the host first; its accounts' profiles follow). */
+function ProxyEndpoint({proxy,onDone}:{proxy:Any;onDone:()=>void}){
+ const [open,setOpen]=useState(false);const [line,setLine]=useState('');const [protocol,setProtocol]=useState<string>(proxy.protocol??'socks5');
+ const [label,setLabel]=useState<string>(proxy.label??'');const [expiresAt,setExpiresAt]=useState('');const [preview,setPreview]=useState<Any|null>(null);
+ const body=()=>{const f=proxyFields(line,protocol);if(!f||!f.host||!(f.port>0)){feedback.message.error('地址格式：主机:端口:用户:密码，或 socks5://用户:密码@主机:端口');return null;}return {...f,label,...(expiresAt.trim()?{expiresAt:expiresAt.trim()}:{})};};
+ const check=async()=>{const b=body();if(!b)return;setPreview(null);setPreview(await run(()=>api(`/proxies/${proxy.id}/endpoint/preview`,'POST',b),'预检完成')??null);};
+ return <>
+  <Button size="small" onClick={()=>{setOpen(true);setPreview(null);}}>更换地址</Button>
+  <Modal open={open} title={`更换代理地址 ${proxy.label||proxy.exit_ip||proxy.id.slice(0,8)}`} onCancel={()=>setOpen(false)} width={760} destroyOnHidden
+   okText="实测并更换" okButtonProps={{disabled:!preview?.ok}}
+   onOk={async()=>{const b=body();if(!b)return;const r=await run(()=>api(`/proxies/${proxy.id}/endpoint`,'POST',{...b,confirm:true}),'已更换');if(r){feedback.message.info(`新出口 ${r.exitIp}（${r.country}${r.timezone?` / ${r.timezone}`:''}），改写环境 ${r.profilesUpdated} 个`);setOpen(false);onDone();}}}>
+   <Space direction="vertical" style={{width:'100%'}}>
+    <Alert type="info" showIcon message="绑定的账号、容量和并行设置不变；只有从没登录过的账号所在的代理能换地址。确认时先从宿主实测新地址的出口，国家/时区一致才会更换。"/>
+    <Input placeholder="主机:端口:用户:密码，或 socks5://用户:密码@主机:端口" value={line} onChange={e=>{setLine(e.target.value);setPreview(null);}}/>
+    <Space wrap><Text>协议（无前缀时）</Text><Select style={{width:120}} value={protocol} onChange={v=>{setProtocol(v);setPreview(null);}} options={[{value:'socks5',label:'SOCKS5'},{value:'http',label:'HTTP'},{value:'https',label:'HTTPS'}]}/>
+     <Input addonBefore="标签" style={{width:280}} value={label} onChange={e=>setLabel(e.target.value)}/>
+     <Input addonBefore="到期（可空）" style={{width:330}} placeholder="2026-11-24T00:00:00+08:00" value={expiresAt} onChange={e=>setExpiresAt(e.target.value)}/></Space>
+    <Button onClick={check}>预检</Button>
+    {preview&&<>
+     {preview.ok?<Alert type="success" showIcon message="预检通过：点“实测并更换”后先实测出口再更换"/>:<Alert type="error" showIcon message="不能更换" description={<ul>{preview.failures.map((f:string)=><li key={f}>{f}</li>)}</ul>}/>}
+     <Descriptions size="small" column={1} bordered items={[
+      {label:'当前',children:`${preview.proxy.protocol} · ${preview.proxy.country} · ${preview.proxy.timezone} · 出口 ${preview.proxy.exitIp??'—'} · ${preview.proxy.status}`},
+      {label:'绑定账号',children:preview.accounts.length?preview.accounts.map((a:Any)=>`${a.username}（${a.status}${a.profile?'，有环境':''}）`).join('、'):'无'},
+      {label:'后果',children:<ul style={{margin:0,paddingLeft:18}}>{preview.consequences.map((c:string)=><li key={c}>{c}</li>)}</ul>},
+     ]}/>
+    </>}
+   </Space>
+  </Modal>
+ </>;
+}
+
+/** R104: a new password and / or 2FA secret for one account (blank = unchanged; nothing is queued). */
+function AccountEdit({account,onDone}:{account:Any;onDone:()=>void}){
+ const [open,setOpen]=useState(false);
+ return <>
+  <Button size="small" onClick={()=>setOpen(true)}>修改</Button>
+  <Modal open={open} title={`修改账号 ${account.username}`} footer={null} onCancel={()=>setOpen(false)} destroyOnHidden>
+   <Alert type="info" showIcon style={{marginBottom:12}} message="用户名不能改；留空的项保持不变。只改保存的凭据，不会自动登录，状态不变。"/>
+   <Form layout="vertical" onFinish={async v=>{const b={...(v.password?{password:v.password}:{}),...(v.totpSecret?.trim()?{totpSecret:v.totpSecret.trim()}:{})};
+    if(!Object.keys(b).length){feedback.message.error('至少填写新密码或新 2FA 密钥');return;}
+    if(await run(()=>api(`/accounts/${account.id}`,'PUT',b),'已修改')){setOpen(false);onDone();}}}>
+    <Form.Item name="password" label="新密码"><Input.Password autoComplete="new-password"/></Form.Item>
+    <Form.Item name="totpSecret" label="新 2FA 密钥（Base32）"><Input autoComplete="off"/></Form.Item>
+    <Button type="primary" htmlType="submit">保存</Button></Form></Modal>
+ </>;
+}
+
 /** R56: explicit, audited re-qualification of ONE proxy (all its old accounts retired, idle, windows closed). */
 function ProxyReuse({proxy,onDone}:{proxy:Any;onDone:()=>void}){
  const [open,setOpen]=useState(false);const [share,setShare]=useState(1);const [preview,setPreview]=useState<Any|null>(null);
@@ -455,7 +584,7 @@ function ProxyReuse({proxy,onDone}:{proxy:Any;onDone:()=>void}){
    okText="确认复用" okButtonProps={{danger:true,disabled:!preview?.ok}}
    onOk={async()=>{if(await run(()=>api(`/proxies/${proxy.id}/reuse`,'POST',{shareLimit:share,confirm:true}),'已复用')){setOpen(false);onDone();}}}>
    <Space direction="vertical" style={{width:'100%'}}>
-    <Space><Text>最多服务账号数</Text><InputNumber min={1} max={5} value={share} onChange={v=>{const n=Number(v??1);setShare(n);void check(n);}}/><Text type="secondary">（大于 1 时共用此出口的账号会话严格串行）</Text></Space>
+    <Space><Text>最多服务账号数</Text><InputNumber min={1} max={6} value={share} onChange={v=>{const n=Number(v??1);setShare(n);void check(n);}}/><Text type="secondary">（大于 1 时共用此出口的账号会话严格串行）</Text></Space>
     {preview&&<>
      {preview.ok?<Alert type="info" showIcon message="预检通过：确认时还会向比特浏览器核对旧窗口与使用该代理的环境"/>:<Alert type="error" showIcon message="不能复用" description={<ul>{preview.failures.map((f:string)=><li key={f}>{f}</li>)}</ul>}/>}
      <Descriptions size="small" column={1} bordered items={[
@@ -479,7 +608,7 @@ function ProxySharing({proxy,onDone}:{proxy:Any;onDone:()=>void}){
    okText="确认配置" okButtonProps={{disabled:!preview?.ok}}
    onOk={async()=>{if(await run(()=>api(`/proxies/${proxy.id}/sharing`,'POST',{shareLimit:share,parallel:parallel&&share>1,confirm:true}),'已配置')){setOpen(false);onDone();}}}>
    <Space direction="vertical" style={{width:'100%'}}>
-    <Space><Text>最多服务账号数</Text><InputNumber min={1} max={5} value={share} onChange={v=>{const n=Number(v??1);setShare(n);void check(n,parallel);}}/>
+    <Space><Text>最多服务账号数</Text><InputNumber min={1} max={6} value={share} onChange={v=>{const n=Number(v??1);setShare(n);void check(n,parallel);}}/>
      <Checkbox checked={parallel} disabled={share<2} onChange={e=>{setParallel(e.target.checked);void check(share,e.target.checked);}}>允许不同账号并行会话</Checkbox></Space>
     {preview&&<>
      {preview.ok?<Alert type="info" showIcon message="预检通过"/>:<Alert type="error" showIcon message="不能配置" description={<ul>{preview.failures.map((f:string)=><li key={f}>{f}</li>)}</ul>}/>}
@@ -503,7 +632,9 @@ function Proxies(){
    {title:'绑定账号',dataIndex:'username',render:(u:string)=>u?u.slice(0,3)+'***':'—'},{title:'使用/上限',render:(_:any,r:Any)=><Space size={4}>{`${r.accounts_bound??0}/${r.share_limit??1}`}{r.parallel_sessions&&<Tag color="purple">并行</Tag>}</Space>},{title:'到期',dataIndex:'expires_at',render:fmt},
    {title:'',render:(_:any,r:Any)=><Space size={4}>{r.status==='available'&&<Popconfirm title="停用该代理？" onConfirm={()=>run(()=>api(`/proxies/${r.id}`,'PUT',{status:'retired'})).then(reload)}><Button size="small" danger>停用</Button></Popconfirm>}
     {(r.status==='retired'||r.burned)&&<ProxyReuse proxy={r} onDone={reload}/>}
-    {!r.burned&&['available','bound'].includes(r.status)&&<ProxySharing proxy={r} onDone={reload}/>}</Space>}]}/>
+    {!r.burned&&['available','bound'].includes(r.status)&&<ProxySharing proxy={r} onDone={reload}/>}
+    {!r.burned&&r.status!=='retired'&&<ProxyEndpoint proxy={r} onDone={reload}/>}
+    <InitializeResource kind="proxies" id={r.id} onDone={reload}/></Space>}]}/>
   <Modal open={open} title="批量添加代理" footer={null} onCancel={()=>setOpen(false)} destroyOnHidden>
    <Form layout="vertical" initialValues={{country:'US',timezone:'America/New_York',locale:'en-US',protocol:'http'}} onFinish={async v=>{const r=await run(()=>api('/proxies/bulk','POST',proxyBulkPayload(v)),'已处理');if(r){feedback.modal.info({title:'结果',content:r.map((x:Any)=>`第 ${x.line} 行：${x.ok?'成功':x.message}`).join('\n')});setOpen(false);reload();}}}>
     <Form.Item name="lines" label="每行 scheme://用户:密码@主机:端口，或 主机:端口:用户:密码" rules={[{required:true}]}><Input.TextArea rows={5}/></Form.Item>
@@ -597,16 +728,386 @@ function AiAndKeys(){
  </Space>;
 }
 
-const pages:Record<string,[string,()=>React.ReactElement|null]>={runs:['全流程',Runs],accounts:['账号',Accounts],proxies:['代理',Proxies],hosts:['宿主',Hosts],procurement:['采购',Procurement],jobs:['任务队列',Jobs],ai:['AI 与接口',AiAndKeys]};
-function Shell(){
- const [authed,setAuthed]=useState<boolean|null>(null);const [page,setPage]=useState('runs');
- useEffect(()=>{api('/me').then(()=>setAuthed(true)).catch(()=>setAuthed(false));const f=()=>setAuthed(false);window.addEventListener('session-expired',f);return ()=>window.removeEventListener('session-expired',f);},[]);
- if(authed===null)return null;if(!authed)return <Login onDone={()=>setAuthed(true)}/>;
- const Page=pages[page][1];
- return <Layout style={{minHeight:'100vh'}}>
-  <Sider theme="light" width={170}><div style={{padding:16,fontWeight:600}}>Creator WinOS</div>
-   <Menu selectedKeys={[page]} onClick={e=>setPage(e.key)} items={Object.entries(pages).map(([k,[l]])=>({key:k,label:l}))}/></Sider>
-  <Layout><Header style={{background:'#fff',display:'flex',justifyContent:'flex-end',alignItems:'center'}}><Button onClick={()=>api('/logout','POST').then(()=>setAuthed(false))}>退出</Button></Header>
-   <Content style={{padding:24}}><Page/></Content></Layout></Layout>;
+// 养号 + Reels 采集 (user design 2026-11-10): pick a browser window → warm-up by niche bloggers of the IP's country →
+// Reels: watch/save only that country, collect every author (序号 / 博主ID / 用户名 / 主页链接). Japan and Korea only for now.
+const growStates:Record<string,[string,string]>={starting:['启动中','processing'],running:['运行中','processing'],stopping:['停止中','warning'],stopped:['已结束','default'],failed:['失败','error'],restricted:['账号受限','error']};
+function GrowStart({w,onDone}:{w:Any;onDone:()=>void}){
+ const [form]=Form.useForm();const stopBy=Form.useWatch('stopBy',form);
+ return <Form form={form} layout="vertical" initialValues={{mode:'full',stopBy:'count',stopValue:25000,gapMin:1,gapMax:2,countryHour:40,minFollowers:10000,maxFollowers:null}}
+  onFinish={async v=>{if(await run(()=>api('/grow/start','POST',{email:w.email,...v}),'已开始'))onDone();}}>
+  <Alert style={{marginBottom:12}} type="info" showIcon message={w.firstDone?'这个窗口已完成首次养号：本次先补关注没关注上的博主，再每个关注博主看 1 个推荐博主的 1 个视频，然后采集。':'首次运行：清空关注 → 按 9 个赛道各关注 2 个本国博主 → 每人看 3 个视频并收藏 → 每人 1 个推荐博主看 3 个视频并收藏 → 采集（前台每看 3–5 个本国视频随机收藏 1 个，不设上限）。'}/>
+  <Form.Item name="mode" label="内容"><Radio.Group options={[{label:'养号 + 采集',value:'full'},{label:'关注新博主 + 采集',value:'fresh'},{label:'只采集',value:'collect'}]}/></Form.Item>
+  <Form.Item label="采集停止条件"><Space>
+   <Form.Item name="stopBy" noStyle><Select style={{width:120}} onChange={(v:string)=>form.setFieldValue('stopValue',v==='count'?25000:120)} options={[{label:'按数量',value:'count'},{label:'按时长',value:'minutes'}]}/></Form.Item>
+   <Form.Item name="stopValue" noStyle rules={[{required:true}]}><InputNumber min={1} max={100000}/></Form.Item><Text>{stopBy==='count'?'个博主':'分钟'}</Text></Space></Form.Item>
+  <Row gutter={12}>
+   <Col span={8}><Form.Item name="gapMin" label="翻页间隔下限(秒)"><InputNumber min={0} max={120} style={{width:'100%'}}/></Form.Item></Col>
+   <Col span={8}><Form.Item name="gapMax" label="翻页间隔上限(秒)"><InputNumber min={0} max={300} style={{width:'100%'}}/></Form.Item></Col>
+   <Col span={8}><Form.Item name="countryHour" label="查国家每小时上限"><InputNumber min={0} max={200} style={{width:'100%'}}/></Form.Item></Col>
+   <Col span={12}><Form.Item name="minFollowers" label="关注博主粉丝下限"><InputNumber min={0} style={{width:'100%'}}/></Form.Item></Col>
+   <Col span={12}><Form.Item name="maxFollowers" label="关注博主粉丝上限"><InputNumber placeholder="不限" min={1} style={{width:'100%'}}/></Form.Item></Col>
+  </Row>
+  <Button type="primary" htmlType="submit" block>开始</Button>
+ </Form>;
 }
-createRoot(document.getElementById('root')!).render(<ConfigProvider locale={zhCN}><AntApp><FeedbackBridge/><Shell/></AntApp></ConfigProvider>);
+// 详情 (user request 2026-11-10): every run of a window, every collected author (by run or all), searchable, downloadable.
+const growCsv=(email:string,run?:string)=>`/api/admin/grow/export.csv?email=${encodeURIComponent(email)}${run?`&run=${run}`:''}`;
+function GrowDetail({w}:{w:Any}){
+ const hist=useLoad<Any[]>(`/grow/history?email=${encodeURIComponent(w.email)}`,[],w.run&&['starting','running','stopping'].includes(w.run.state)?10000:0);
+ const [run,setRun]=useState<string|undefined>();const [q,setQ]=useState('');const [kw,setKw]=useState('');const [page,setPage]=useState(1);const [size,setSize]=useState(50);
+ const list=useLoad<Any>(`/grow/collected?email=${encodeURIComponent(w.email)}${run?`&run=${run}`:''}${kw?`&q=${encodeURIComponent(kw)}`:''}&page=${page}&size=${size}`);
+ const runs=rows(hist.data);
+ const label=(r:Any)=>`${fmt(r.startedAt)} · ${growStates[r.state]?.[0]??r.state} · 采集 ${r.counts?.collectedRun??0}`;
+ return <Space direction="vertical" style={{width:'100%'}} size="large">
+  <Card size="small" title={`运行记录（${runs.length} 次）`} extra={<Button size="small" onClick={hist.reload} loading={hist.loading}>刷新</Button>}>
+   <Table size="small" rowKey="id" dataSource={runs} pagination={false} scroll={{x:true}} columns={[
+    {title:'开始',dataIndex:'startedAt',render:fmt},{title:'结束',dataIndex:'endedAt',render:(v:string)=>v?fmt(v):'—'},
+    {title:'状态',render:(_:any,r:Any)=><><Badge status={(growStates[r.state]?.[1]??'default') as any} text={growStates[r.state]?.[0]??r.state}/>{r.error&&<><br/><Text type="danger" style={{fontSize:12}}>{r.error}</Text></>}</>},
+    {title:'内容',render:(_:any,r:Any)=>r.warmOnly?'养号 · 最多 4 小时':r.mode?`${r.mode==='full'?'养号+采集':r.mode==='fresh'?'关注新博主+采集':'只采集'} · ${r.stopBy==='count'?`采 ${r.stopValue} 个`:`采 ${r.stopValue} 分钟`}`:'—'},
+    {title:'采集',render:(_:any,r:Any)=>r.counts?.collectedRun??0},
+    {title:'明细',render:(_:any,r:Any)=><Text style={{fontSize:12}}>翻页 {r.counts?.pages??0} · 收藏 {r.counts?.saves??0} · 看视频 {r.counts?.watched??0} · 关注 {r.counts?.followed??0} · 取关 {r.counts?.unfollowed??0}</Text>},
+    {title:'',render:(_:any,r:Any)=>r.lastNo>=r.firstNo?<Space><Button size="small" onClick={()=>{setRun(r.id);setPage(1);}}>看记录</Button><Button size="small" href={growCsv(w.email,r.id)}>下载</Button></Space>:<Text type="secondary" style={{fontSize:12}}>没有采集</Text>}]}/>
+  </Card>
+  <Card size="small" title={`采集记录（${list.data?.total??0} 个）`} extra={<Button size="small" type="primary" href={growCsv(w.email,run)}>下载当前表格</Button>}>
+   <Space wrap style={{marginBottom:12}}>
+    <Select style={{width:360}} value={run??''} onChange={v=>{setRun(v||undefined);setPage(1);}} options={[{label:'全部运行',value:''},...runs.filter(r=>r.lastNo>=r.firstNo).map(r=>({label:label(r),value:r.id}))]}/>
+    <Input.Search allowClear placeholder="搜用户名或博主ID" style={{width:240}} value={q} onChange={e=>setQ(e.target.value)} onSearch={v=>{setKw(v.trim());setPage(1);}}/>
+   </Space>
+   <Table size="small" rowKey="pk" loading={list.loading} dataSource={rows(list.data?.rows)}
+    pagination={{current:page,pageSize:size,total:list.data?.total??0,showSizeChanger:true,pageSizeOptions:[20,50,100,200],onChange:(p,s)=>{setPage(p);setSize(s);}}}
+    columns={[{title:'序号',dataIndex:'no',width:90},{title:'博主ID',dataIndex:'pk'},{title:'用户名',dataIndex:'username'},
+     {title:'主页链接',dataIndex:'url',render:(u:string)=><a href={u} target="_blank" rel="noreferrer">{u}</a>}]}/>
+  </Card>
+ </Space>;
+}
+// 轮动采集 (user decision 2026-11-12): the windows queue up; N at a time, each one turn of N minutes, 3 failed pages → next
+// window, no paging gap; total time (from the click) and total count end the rotation. Exports: authors / per-window counts.
+// 2026-11-13: 轮动养号 (rounds per window, no total time); first turn may follow new bloggers; low yield → next window;
+// every rotation (history) can be opened and exported on its own.
+const rotStates:Record<string,[string,string]>={running:['运行中','processing'],stopping:['停止中','warning'],done:['已完成','success'],stopped:['已停止','default'],interrupted:['服务重启中断','error']};
+const rotReasons:Record<string,string>={time:'到时间',count:'到数量',paging_failed:'翻页连续失败 3 次',network:'网络/代理不通',low_yield:'连续几页新博主偏少',manual:'手动停止',error:'出错',restricted:'账号受限',needs_human:'待人工确认',interrupted:'服务重启中断',no_window:'没有可用窗口',rounds:'养号轮次完成',warm_done:'养号完成',warm_timeout:'养号满 4 小时'};
+const rotModes:Record<string,string>={full:'养号 + 采集',collect:'只采集',fresh:'关注新博主 + 采集'};
+const rotKinds:Record<string,string>={collect:'轮动采集',warm:'轮动养号'};
+const rotCsv=(id:string,kind:'authors'|'counts')=>`/api/admin/grow/rotation/export.csv?id=${id}&kind=${kind}`;
+const rotState=(r:Any)=>`${rotStates[r.state]?.[0]??r.state}${r.endReason?`（${rotReasons[r.endReason]??r.endReason}）`:''}`;
+const rotTitle=(r:Any)=>r.batch?`批次轮动 · 第 ${r.batch.number} 批`:rotKinds[r.kind??r.opts?.kind??'collect'];
+const rotPlan=(r:Any)=>(r.kind??r.opts?.kind)==='warm'?`同时 ${r.concurrency??r.opts?.concurrency} 个 · 每个 ${r.warmRounds??r.opts?.warmRounds??1} 轮`:`同时 ${r.concurrency??r.opts?.concurrency} 个 · 每个 ${r.perWindowMinutes??r.opts?.perWindowMinutes} 分钟`;
+// the queue order is the order of `value`; drag a row or use the arrows to move it
+function WindowQueue({windows,value=[],onChange,groupSize}:{windows:Any[];value?:string[];onChange?:(v:string[])=>void;groupSize?:number}){
+ const [order,setOrder]=useState<string[]>(()=>[...value,...windows.map(w=>w.email).filter(e=>!value.includes(e))]);
+ const [drag,setDrag]=useState<string|null>(null);
+ const all=[...order.filter(e=>windows.some(w=>w.email===e)),...windows.map(w=>w.email).filter(e=>!order.includes(e))];
+ const on=new Set(value);
+ const emit=(o:string[],sel:Set<string>)=>{setOrder(o);onChange?.(o.filter(e=>sel.has(e)));};
+ const move=(from:number,to:number)=>{if(to<0||to>=all.length||from===to)return;const o=[...all];const [x]=o.splice(from,1);o.splice(to,0,x);emit(o,on);};
+ const label=(e:string)=>{const w=windows.find(x=>x.email===e)!;return `${w.seq!=null?`#${w.seq} `:''}${w.name||w.email}（${w.lastEgressCountry||'—'}）`;};
+ return <div className="queue-account-list" style={{display:'flex',flexDirection:'column',gap:2}}>
+  {all.map((e,i)=>{
+   const selectedIndex=value.indexOf(e);
+   return <React.Fragment key={e}>
+   {groupSize&&selectedIndex>=0&&selectedIndex%groupSize===0&&<div className="queue-batch-label">第 {Math.floor(selectedIndex/groupSize)+1} 批</div>}
+   <div draggable onDragStart={()=>setDrag(e)} onDragEnd={()=>setDrag(null)}
+   onDragOver={ev=>{ev.preventDefault();if(drag&&drag!==e)move(all.indexOf(drag),i);}}
+   style={{display:'flex',alignItems:'center',gap:8,padding:'2px 6px',borderRadius:6,cursor:'grab',background:drag===e?'#e6f4ff':undefined}}>
+   <HolderOutlined style={{color:'#bfbfbf'}}/>
+   <Checkbox checked={on.has(e)} onChange={ev=>{const s=new Set(on);if(ev.target.checked)s.add(e);else s.delete(e);emit(all,s);}}>{label(e)}</Checkbox>
+   <span style={{marginLeft:'auto'}}><Button aria-label={`上移 ${label(e)}`} size="small" type="text" icon={<ArrowUpOutlined/>} disabled={i===0} onClick={()=>move(i,i-1)}/><Button aria-label={`下移 ${label(e)}`} size="small" type="text" icon={<ArrowDownOutlined/>} disabled={i===all.length-1} onClick={()=>move(i,i+1)}/></span>
+  </div></React.Fragment>;})}
+ </div>;
+}
+// 定时启动 (user request 2026-11-14): a local date-time; the panel and the form show how long until it starts
+const localInput=(t:number)=>{const d=new Date(t);const p=(n:number)=>String(n).padStart(2,'0');return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;};
+const untilText=(ms:number)=>{if(ms<=0)return '马上开始';const m=Math.ceil(ms/60_000),h=Math.floor(m/60);return [h?`${h} 小时`:'',m%60||!h?`${m%60} 分钟`:''].filter(Boolean).join(' ')+'后开始';};
+function useNow(every=30_000){const [n,setN]=useState(Date.now());useEffect(()=>{const t=setInterval(()=>setN(Date.now()),every);return ()=>clearInterval(t);},[every]);return n;}
+function RotationStart({windows,onDone}:{windows:Any[];onDone:()=>void}){
+ const [form]=Form.useForm();const kind=Form.useWatch('kind',form)??'collect';
+ const when=Form.useWatch('when',form)??'now';const startAt=Form.useWatch('startAt',form) as string|undefined;const now=useNow();
+ const at=startAt?new Date(startAt).getTime():NaN;
+ return <Form form={form} layout="vertical" initialValues={{kind:'collect',emails:windows.map(w=>w.email),concurrency:4,perWindowMinutes:120,totalHours:12,totalCount:0,warm:'fresh',lowPages:3,lowNew:2,warmRounds:1,reelsMinutes:30,countryHour:40,minFollowers:10000,maxFollowers:null,
+  when:'now',startAt:localInput(Math.ceil((Date.now()+3600_000)/3600_000)*3600_000)}}
+  onFinish={async v=>{const {totalHours,when,startAt,...b}=v;const later=when==='later';
+   const body={...b,totalMinutes:b.kind==='warm'?0:Math.round(Number(totalHours)*60),...(later?{startAt:new Date(startAt).toISOString()}:{})};
+   if(await run(()=>api('/grow/rotation/start','POST',body),later?`已定时，${untilText(new Date(startAt).getTime()-Date.now())}`:b.kind==='warm'?'轮动养号已开始':'轮动已开始'))onDone();}}>
+  <Form.Item name="kind" label="类型"><Radio.Group optionType="button" options={[{label:'轮动采集',value:'collect'},{label:'轮动养号',value:'warm'}]}/></Form.Item>
+  <Form.Item name="emails" label="参与的窗口（按列表顺序排队）" rules={[{required:true}]}>
+   <WindowQueue windows={windows}/></Form.Item>
+  <Row gutter={12}>
+   <Col span={8}><Form.Item name="concurrency" label="同时运行窗口数"><InputNumber min={1} max={20} style={{width:'100%'}}/></Form.Item></Col>
+   {kind==='warm'?<>
+    <Col span={8}><Form.Item name="warmRounds" label="每个窗口养号轮数"><InputNumber min={1} max={50} style={{width:'100%'}}/></Form.Item></Col>
+    <Col span={8}><Form.Item name="reelsMinutes" label="每轮刷 Reels（分钟）"><InputNumber min={1} max={600} style={{width:'100%'}}/></Form.Item></Col>
+   </>:<>
+    <Col span={8}><Form.Item name="perWindowMinutes" label="每个窗口采集（分钟）"><InputNumber min={5} max={1440} style={{width:'100%'}}/></Form.Item></Col>
+    <Col span={8}><Form.Item name="totalHours" label="任务总时长（小时，含养号）"><InputNumber min={0.2} max={168} step={0.5} style={{width:'100%'}}/></Form.Item></Col>
+    <Col span={8}><Form.Item name="totalCount" label="总条数（0 = 不限）"><InputNumber min={0} max={10000000} style={{width:'100%'}}/></Form.Item></Col>
+    <Col span={16}><Form.Item label="低产换号（0 = 关闭）"><Space>
+     <Text>连续</Text><Form.Item name="lowPages" noStyle><InputNumber min={0} max={100} style={{width:70}}/></Form.Item>
+     <Text>页每页新博主少于</Text><Form.Item name="lowNew" noStyle><InputNumber min={0} max={100} style={{width:70}}/></Form.Item><Text>个就换下一个</Text></Space></Form.Item></Col>
+    <Col span={24}><Form.Item name="warm" label="养号"><Radio.Group options={[{label:'先全部养号，再轮动采集（每号最多 4 小时）',value:'fresh'},{label:'第一轮养号（不新增关注）',value:'first'},{label:'每轮都养号（不新增关注）',value:'always'},{label:'只采集',value:'never'}]}/></Form.Item></Col>
+   </>}
+   <Col span={8}><Form.Item name="countryHour" label="查国家每小时上限"><InputNumber min={0} max={200} style={{width:'100%'}}/></Form.Item></Col>
+   <Col span={8}><Form.Item name="minFollowers" label="关注博主粉丝下限"><InputNumber min={0} style={{width:'100%'}}/></Form.Item></Col>
+   <Col span={8}><Form.Item name="maxFollowers" label="关注博主粉丝上限"><InputNumber placeholder="不限" min={1} style={{width:'100%'}}/></Form.Item></Col>
+  </Row>
+  <Form.Item label="启动时间"><Space wrap>
+   <Form.Item name="when" noStyle><Radio.Group optionType="button" options={[{label:'立即开始',value:'now'},{label:'定时开始',value:'later'}]}/></Form.Item>
+   {when==='later'&&<>
+    <Form.Item name="startAt" noStyle rules={[{validator:(_:any,v:string)=>v&&new Date(v).getTime()>Date.now()+30_000?Promise.resolve():Promise.reject(new Error('请选一个以后的时间'))}]}>
+     <Input type="datetime-local" min={localInput(now)} style={{width:220}}/></Form.Item>
+    <Text strong>{isNaN(at)?'—':at>now?untilText(at-now):'这个时间已经过了'}</Text>
+   </>}
+  </Space></Form.Item>
+  <Button type="primary" htmlType="submit" block>{when==='later'?(kind==='warm'?'定时开始轮动养号':'定时开始轮动'):kind==='warm'?'开始轮动养号':'开始轮动'}</Button>
+ </Form>;
+}
+/** One rotation in full: per-window totals, every turn, the log, its exports (current or history). */
+function RotationView({id}:{id:string}){
+ const d=useLoad<Any>(`/grow/rotation/detail?id=${id}`,[id],5000);const r=d.data;
+ if(!r)return null;
+ const active=['running','stopping'].includes(r.state);const warm=r.opts?.kind==='warm';
+ return <Space direction="vertical" style={{width:'100%'}}>
+  <Space wrap size="large">
+   <Badge status={(rotStates[r.state]?.[1]??'default') as any} text={`${rotTitle(r)} · ${rotState(r)}`}/>
+   {r.phase&&<Tag color={r.phase==='warm'?'gold':'blue'}>{r.phase==='warm'?'养号阶段':'采集阶段'}</Tag>}
+   <Text>开始 {fmt(r.startedAt)}</Text>{(r.endedAt||r.endsAt)&&<Text>{r.endedAt?'结束':'截止'} {fmt(r.endedAt||r.endsAt)}</Text>}
+   <Text strong>共采 {r.collected} 个</Text><Text>{rotPlan(r)} · {r.turns.length} 轮</Text>
+  </Space>
+  <Space wrap><Button type="primary" href={rotCsv(r.id,'authors')}>导出这次轮动博主</Button><Button href={rotCsv(r.id,'counts')}>导出各窗口数量</Button></Space>
+  <Table size="small" rowKey="email" pagination={false} dataSource={rows(r.totals)} columns={[
+   {title:'窗口',dataIndex:'name'},{title:'国家',dataIndex:'country'},{title:'轮数',dataIndex:'turns'},{title:'采集博主数',dataIndex:'collected'},
+   {title:'状态',render:(_:any,x:Any)=>r.excluded?.[x.email]?<Text type="danger">已退出：{r.excluded[x.email]}</Text>:active&&rows(r.running).includes(x.email)?<Badge status="processing" text="运行中"/>:active?'排队':'—'}]}/>
+  <Table size="small" rowKey={(x:Any)=>x.email+x.runId} pagination={{pageSize:20}} dataSource={[...rows(r.turns)].reverse()} columns={[
+   {title:'窗口',dataIndex:'name'},{title:'方式',dataIndex:'mode',render:(m:string,x:Any)=>warm||x.phase==='warm'?'养号':rotModes[m]??m},{title:'开始',dataIndex:'startedAt',render:fmt},
+   {title:'结束',render:(_:any,x:Any)=>x.endedAt?`${fmt(x.endedAt)} · ${rotReasons[x.endReason]??x.endReason??''}`:'运行中'},{title:'采集',dataIndex:'collected'},
+   {title:'',render:(_:any,x:Any)=>x.error?<Text type="danger">{x.error}</Text>:null}]}/>
+  <pre style={{fontSize:12,whiteSpace:'pre-wrap',maxHeight:360,overflow:'auto'}}>{[...rows(r.log)].reverse().join('\n')}</pre>
+ </Space>;
+}
+function RotationPanel({windows,info,onChange}:{windows:Any[];info:ReturnType<typeof useLoad<Any>>;onChange:()=>void}){
+ const [view,setView]=useState<string|null>(null);
+ const cur=info.data?.current;const hist=rows(info.data?.history);const sch=info.data?.scheduled;const now=useNow();
+ const active=cur&&['running','stopping'].includes(cur.state);const legacyActive=active&&!cur.batch;const warm=cur?.opts?.kind==='warm';
+ const name=(e:string)=>{const w=windows.find(x=>x.email===e);return w?.name||e;};
+ return <Card className="console-panel" title="轮动记录" extra={legacyActive&&<Popconfirm title="停止本次轮动？" onConfirm={()=>run(()=>api('/grow/rotation/stop','POST',{}),'已发送停止').then(()=>{info.reload();onChange();})}>
+  <Button danger disabled={cur.state==='stopping'}>停止单次轮动</Button>
+ </Popconfirm>}>
+  {sch&&<Space wrap size="large" style={{marginBottom:12}}>
+   <Tag color="purple">已定时</Tag>
+   <Text strong>{fmt(sch.at)} 开始 · {untilText(new Date(sch.at).getTime()-now)}</Text>
+   <Text>{rotKinds[sch.kind]??sch.kind} · {sch.windows??'全部'} 个窗口 · 同时 {sch.concurrency} 个 · {sch.kind==='warm'?`每个 ${sch.warmRounds} 轮`:`每个 ${sch.perWindowMinutes} 分钟 · 总 ${Math.round(sch.totalMinutes/6)/10} 小时`}</Text>
+   <Popconfirm title="取消这个定时轮动？" onConfirm={()=>run(()=>api('/grow/rotation/schedule/cancel','POST',{}),'已取消定时').then(()=>info.reload())}><Button size="small" danger>取消定时</Button></Popconfirm>
+  </Space>}
+  {info.data?.scheduleNote&&<div style={{marginBottom:12}}><Text type="danger">{info.data.scheduleNote}</Text></div>}
+  {cur&&!cur.batch&&<>
+   <Space wrap size="large" style={{marginBottom:12}}>
+    <Badge status={(rotStates[cur.state]?.[1]??'default') as any} text={`${active?'当前':'上次'}${rotKinds[cur.opts?.kind??'collect']}：${rotState(cur)}`}/>
+    {cur.phase&&<Tag color={cur.phase==='warm'?'gold':'blue'}>{cur.phase==='warm'?'养号阶段':'采集阶段'}</Tag>}
+    <Text>开始 {fmt(cur.startedAt)}</Text>{(active?cur.endsAt:cur.endedAt)&&<Text>{active?'截止':'结束'} {fmt(active?cur.endsAt:cur.endedAt)}</Text>}
+    <Text strong>共采 {cur.collected}{cur.opts.totalCount?` / ${cur.opts.totalCount}`:''} 个</Text>
+    <Text>{rotPlan(cur)} · {cur.turns.length} 轮</Text>
+    {active&&<Text>正在跑：{(rows(cur.running) as unknown as string[]).map(name).join('、')||'—'}</Text>}
+    {active&&cur.pausedUntil&&new Date(cur.pausedUntil).getTime()>now&&<Tag color="orange">网络/代理不通，{fmt(cur.pausedUntil)} 前不开新窗口</Tag>}
+   </Space>
+   {active&&<Table size="small" rowKey="email" pagination={false} dataSource={rows(cur.totals)} columns={[
+    {title:'窗口',dataIndex:'name'},{title:'国家',dataIndex:'country'},{title:warm?'已养轮数':'轮数',dataIndex:'turns'},{title:'采集博主数',dataIndex:'collected'},
+    {title:'状态',render:(_:any,r:Any)=>cur.excluded?.[r.email]?<Text type="danger" style={{fontSize:12}}>已退出：{cur.excluded[r.email]}</Text>:rows(cur.running).includes(r.email)?<Badge status="processing" text="运行中"/>:'排队'}]}/>}
+  </>}
+  {hist.length>0&&<Table style={{marginTop:12}} size="small" scroll={{x:970}} rowKey="id" pagination={{pageSize:10}} dataSource={hist} columns={[
+   {title:'历史轮动',dataIndex:'startedAt',render:fmt},{title:'结束',dataIndex:'endedAt',render:(v:string)=>v?fmt(v):'—'},
+   {title:'类型',render:(_:any,r:Any)=>rotTitle(r)},{title:'状态',render:(_:any,r:Any)=>rotState(r)},
+   {title:'设置',render:(_:any,r:Any)=>rotPlan(r)},{title:'窗口',dataIndex:'windows'},{title:'轮数',dataIndex:'turns'},{title:'采集',dataIndex:'collected'},
+   {title:'',render:(_:any,r:Any)=><Space><Button size="small" onClick={()=>setView(r.id)}>查看</Button><Button size="small" href={rotCsv(r.id,'authors')}>导出博主</Button><Button size="small" href={rotCsv(r.id,'counts')}>导出数量</Button></Space>}]}/>}
+  <Drawer open={!!view} width="min(900px, 100vw)" title="轮动详情" onClose={()=>setView(null)} destroyOnClose>{view&&<RotationView id={view}/>}</Drawer>
+ </Card>;
+}
+function Grow(){
+ const windows=useLoad<Any[]>('/grow/windows',[],5000);
+ const schedule=useLoad<{plan:BatchView|null}>('/grow/batch',[],3000);
+ const rotation=useLoad<Any>('/grow/rotation',[],5000);
+ const [setup,setSetup]=useState<{mode:'batch'|'legacy';open:boolean}>({mode:'batch',open:false});
+ const showSetup=(mode:'batch'|'legacy')=>setSetup({mode,open:true});
+ const closeSetup=()=>setSetup(value=>({...value,open:false}));
+ const [tab,setTab]=useState('queue');
+ const [starting,setStarting]=useState<Any|null>(null);
+ const [logOf,setLogOf]=useState<string|null>(null);
+ const [detailOf,setDetailOf]=useState<string|null>(null);
+ const now=useNow(15_000);
+ const plan=schedule.data?.plan??null;
+ const list=rows(windows.data);
+ const active=!!plan&&plan.state!=='stopped';
+ const current=rotation.data?.current;
+ const legacyActive=!!current&&!current.batch&&['running','stopping'].includes(current.state);
+ const hasManual=list.some(w=>['starting','running','stopping'].includes(w.run?.state));
+ const canSetUp=!!windows.data&&list.length>0&&!active&&!legacyActive&&!hasManual&&!rotation.data?.scheduled;
+ const logRow=list.find(w=>w.email===logOf);
+ const knownEmails=new Set(list.map(w=>w.email));
+ const previousOrder=plan?.accounts.map(account=>account.email).filter(email=>knownEmails.has(email))??[];
+ const defaultBatchOrder=previousOrder.concat(list.map(w=>w.email).filter(email=>!previousOrder.includes(email)));
+ const reload=()=>{void windows.reload();void schedule.reload();void rotation.reload();};
+ const update=async(email:string,action:BatchAction)=>{
+  await run(()=>api('/grow/batch/account','POST',{email,action}),{pause:'窗口已暂停',continue:'已重新加入队列',retry:'已加入重试队列'}[action]);
+  reload();
+ };
+ const operation=active?<Popconfirm title="停止批次计划并关闭所有运行窗口？" onConfirm={async()=>{
+  await run(()=>api('/grow/batch/stop','POST',{}),'正在停止批次计划');reload();
+ }}><Button danger disabled={plan.state==='stopping'}>停止批次</Button></Popconfirm>
+ :<Button type="primary" icon={<PlayCircleOutlined aria-hidden/>} disabled={!canSetUp} onClick={()=>showSetup('batch')}>启动批次</Button>;
+ return <>
+  <div className="page-heading">
+   <h1>养号采集</h1>
+   <Space wrap>
+    <Button icon={<ReloadOutlined aria-hidden/>} onClick={reload}>刷新</Button>
+    <Button icon={<DownloadOutlined aria-hidden/>} href="/api/admin/grow/export-all.csv">全部窗口导出</Button>
+    <Button icon={<SyncOutlined aria-hidden/>} disabled={active||legacyActive||!list.length} onClick={()=>showSetup('legacy')}>单次轮动</Button>
+    {operation}
+   </Space>
+  </div>
+  <BatchOverview plan={plan} now={now} available={list.length} openWindows={list.filter(w=>w.isOpen||['starting','running','stopping'].includes(w.run?.state)).length} legacyActive={legacyActive}/>
+  <Tabs className="console-tabs" activeKey={tab} onChange={setTab} items={[
+   {key:'queue',label:'批次调度',children:<BatchQueue plan={plan} onAction={update} onSetup={()=>{if(canSetUp)showSetup('batch');}} canSetUp={canSetUp}/>},
+   {key:'history',label:'历史轮动',children:<RotationPanel windows={list} info={rotation} onChange={reload}/>},
+   {key:'windows',label:'浏览器窗口',children:<section className="console-panel">
+    <div className="section-heading"><h2>浏览器窗口</h2></div>
+    <Table size="middle" rowKey="email" scroll={{x:850}} dataSource={list} pagination={{pageSize:10,showSizeChanger:false}} columns={[
+     {title:'窗口',render:(_:any,w:Any)=><span className="table-primary" title={w.email}>{w.name||w.email}</span>},
+     {title:'出口地区',render:(_:any,w:Any)=><Space>{w.run?.country||w.lastEgressCountry||w.proxyRegion||'—'}{!w.hasProxyHost&&<Tag color="orange">缺少代理</Tag>}</Space>},
+     {title:'首次养号',dataIndex:'firstDone',render:(v:boolean)=><Tag color={v?'green':undefined}>{v?'已完成':'待完成'}</Tag>},
+     {title:'累计采集',dataIndex:'collectedTotal',align:'right' as const,render:(n:number)=>n.toLocaleString('zh-CN')},
+     {title:'上次采集',render:(_:any,w:Any)=>w.lastRun?w.lastRun.collected.toLocaleString('zh-CN'):'—'},
+     {title:'状态',render:(_:any,w:Any)=>w.run?<Space wrap><Badge status={(growStates[w.run.state]?.[1]??'default') as any} text={growStates[w.run.state]?.[0]??w.run.state}/>{w.inRotation&&<Tag color="blue">轮动</Tag>}{w.run.error&&<Text type="danger">{w.run.error}</Text>}</Space>:w.isOpen?'窗口已打开':'窗口已关闭'},
+     {title:'操作',render:(_:any,w:Any)=>{
+      const running=w.run&&['starting','running','stopping'].includes(w.run.state);
+      return <Space wrap>
+       {!active&&(running?<Popconfirm title="停止这个窗口？" onConfirm={()=>run(()=>api('/grow/stop','POST',{email:w.email}),'已发送停止').then(reload)}>
+        <Button size="small" danger disabled={w.run.state==='stopping'}>停止</Button>
+       </Popconfirm>:<Button size="small" type="primary" onClick={()=>setStarting(w)}>开始</Button>)}
+       <Button size="small" onClick={()=>setDetailOf(w.email)}>详情</Button>
+       <Button size="small" href={growCsv(w.email)}>下载表格</Button>
+       {w.run&&<Button size="small" onClick={()=>setLogOf(w.email)}>日志</Button>}
+      </Space>;
+     }},
+    ]}/>
+   </section>},
+  ]}/>
+  <Drawer open={setup.open} width="min(680px, 100vw)" title={setup.mode==='batch'?'配置批次轮动':'单次轮动'} onClose={closeSetup} destroyOnHidden>
+   {setup.mode==='batch'&&<BatchSetup emails={defaultBatchOrder} renderQueue={()=> <WindowQueue windows={list} groupSize={batchSize}/>} onStart={async values=>{
+    if(await run(()=>api('/grow/batch/start','POST',values),'批次轮动已启动')){closeSetup();setTab('queue');reload();}
+   }}/>}
+   {setup.mode==='legacy'&&<RotationStart windows={list} onDone={()=>{closeSetup();setTab('history');reload();}}/>}
+  </Drawer>
+  <Drawer open={!!starting} width="min(560px, 100vw)" title={`开始 · ${starting?.name||starting?.email||''}`} onClose={()=>setStarting(null)} destroyOnHidden>
+   {starting&&<GrowStart w={starting} onDone={()=>{setStarting(null);reload();}}/>}
+  </Drawer>
+  <Drawer open={!!detailOf} width="min(1000px, 100vw)" title={`窗口详情 · ${list.find(w=>w.email===detailOf)?.name||detailOf||''}`} onClose={()=>setDetailOf(null)} destroyOnHidden>
+   {detailOf&&<GrowDetail w={list.find(w=>w.email===detailOf)??{email:detailOf}}/>}
+  </Drawer>
+  <Drawer open={!!logOf} width="min(760px, 100vw)" title="运行日志" onClose={()=>setLogOf(null)}>{logRow?.run&&<>
+   {logRow.run.warnings.map((x:string)=><Alert key={x} type="warning" showIcon message={x} style={{marginBottom:6}}/>)}
+   <pre style={{fontSize:12,whiteSpace:'pre-wrap'}}>{[...logRow.run.recent].reverse().join('\n')}</pre></>}
+  </Drawer>
+ </>;
+}
+
+/** 未入库查询 (user design 2026-11-16): exports → split SQL → the missing ids → their homepage links. All in the browser. */
+function FilePick({label,onFiles,loading}:{label:string;onFiles:(f:File[])=>void;loading?:boolean}){
+ const ref=useRef<HTMLInputElement>(null);
+ return <><input ref={ref} type="file" multiple accept=".csv,.xlsx,.txt" style={{display:'none'}} onChange={e=>{const f=[...(e.target.files??[])];e.target.value='';if(f.length)onFiles(f);}}/>
+  <Button type="primary" loading={loading} onClick={()=>ref.current?.click()}>{label}</Button></>;
+}
+function IdCheck(){
+ const [map,setMap]=useState<Map<string,string>|null>(null);const [saved,setSaved]=useState<{savedAt:string;files:string[]}|null>(null);
+ const [srcRows,setSrcRows]=useState<{name:string;count:number;error?:string}[]>([]);
+ const [parts,setParts]=useState(4);const [table,setTable]=useState('InstagramUserInfo');
+ const [busy,setBusy]=useState('');
+ const [miss,setMiss]=useState<{files:{name:string;count:number;error?:string}[];ids:string[];links:string[];notFound:string[]}|null>(null);
+ useEffect(()=>{loadMap().then(v=>{if(v){setMap(new Map(v.pairs));setSaved({savedAt:v.savedAt,files:v.files});}}).catch(()=>{});},[]);
+ const sqlFiles=map?buildSqlFiles([...map.keys()],parts,table):[];
+ const readSources=async(files:File[])=>{
+  setBusy('src');const lists:Author[][]=[];const info:{name:string;count:number;error?:string}[]=[];
+  for(const f of files){try{const a=authorsOf(await readTable(f));lists.push(a);info.push({name:f.name,count:a.length});}catch(e:any){info.push({name:f.name,count:0,error:e.message});}}
+  const m=mergeAuthors(lists);setSrcRows(info);
+  if(m.size){const v={savedAt:new Date().toISOString(),files:info.filter(x=>!x.error).map(x=>x.name),pairs:[...m]};setMap(m);setSaved(v);setMiss(null);
+   await saveMap(v).catch(e=>feedback.message.error('对照表没保存到浏览器:'+e.message));feedback.message.success(`读到 ${m.size} 个不同的博主ID`);}
+  else feedback.message.error('这些文件里没有读到博主ID');
+  setBusy('');
+ };
+ const readMissing=async(files:File[])=>{
+  if(!map)return;setBusy('miss');const all=new Set<string>();const info:{name:string;count:number;error?:string}[]=[];
+  for(const f of files){try{const ids=idsOf(await readTable(f));ids.forEach(x=>all.add(x));info.push({name:f.name,count:ids.length});}catch(e:any){info.push({name:f.name,count:0,error:e.message});}}
+  const ids=[...all].sort();const links:string[]=[];const notFound:string[]=[];
+  for(const id of ids){const u=map.get(id);if(u)links.push(linkOf(u));else notFound.push(id);}
+  setMiss({files:info,ids,links,notFound});setBusy('');
+ };
+ const fileCols=[{title:'文件',dataIndex:'name'},{title:'读到',dataIndex:'count',width:120},{title:'',dataIndex:'error',render:(e?:string)=>e?<Text type="danger">{e}</Text>:null}];
+ return <>
+  <div className="page-heading"><h1>未入库查询</h1></div>
+  <Space direction="vertical" size="large" style={{width:'100%'}}>
+  <Card className="console-panel" title="生成查库 SQL" extra={<FilePick label="选择文件（可多选）" loading={busy==='src'} onFiles={readSources}/>}>
+   {srcRows.length>0&&<Table size="small" rowKey="name" pagination={false} dataSource={srcRows} columns={fileCols} style={{marginBottom:16}}/>}
+   {map?<Space direction="vertical" style={{width:'100%'}}>
+    <Space size="large" wrap>
+     <Statistic title="不同的博主ID" value={map.size}/>
+     <Statistic title="来源文件" value={saved?.files.length??0}/>
+     {saved&&<Statistic title="读取时间" value={fmt(saved.savedAt)}/>}
+    </Space>
+    <Space wrap>
+     <span>表名</span><Input value={table} onChange={e=>setTable(e.target.value.trim()||'InstagramUserInfo')} style={{width:220}}/>
+     <span>拆成</span><InputNumber min={1} max={50} value={parts} onChange={v=>setParts(Number(v)||1)}/><span>份</span>
+    </Space>
+    <Space wrap>
+     <Button onClick={()=>download('查库-先检查索引.sql',explainSql([...map.keys()],table),'text/plain;charset=utf-8')}>下载检查语句</Button>
+     {sqlFiles.map(f=><Button key={f.name} onClick={()=>download(f.name,f.sql,'text/plain;charset=utf-8')}>{f.name}（{f.count}）</Button>)}
+    </Space>
+   </Space>:<Text>还没有上传采集表格</Text>}
+  </Card>
+  <Card className="console-panel" title="生成主页链接表格" extra={<FilePick label="选择文件（可多选）" loading={busy==='miss'} onFiles={readMissing}/>}>
+   {!map&&<Alert type="warning" showIcon message="先在第 1 步上传采集表格"/>}
+   {miss&&<Space direction="vertical" style={{width:'100%'}}>
+    <Table size="small" rowKey="name" pagination={false} dataSource={miss.files} columns={fileCols}/>
+    <Space size="large" wrap>
+     <Statistic title="不在库里的ID" value={miss.ids.length}/>
+     <Statistic title="找到主页链接" value={miss.links.length}/>
+     <Statistic title="没对上" value={miss.notFound.length} valueStyle={miss.notFound.length?{color:'#cf1322'}:undefined}/>
+    </Space>
+    <Space wrap>
+     <Button type="primary" disabled={!miss.links.length} onClick={async()=>download(`未入库-主页链接-${miss.links.length}.xlsx`,await writeXlsx('未入库主页链接','主页链接',miss.links) as BlobPart,'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')}>下载主页链接表格</Button>
+     {miss.notFound.length>0&&<Button onClick={()=>download(`没对上的ID-${miss.notFound.length}.csv`,'id\n'+miss.notFound.join('\n')+'\n','text/csv;charset=utf-8')}>下载没对上的ID</Button>}
+    </Space>
+   </Space>}
+  </Card>
+ </Space></>;
+}
+
+const pages=[
+ {key:'grow',label:'养号采集',icon:<SyncOutlined aria-hidden/>,View:Grow},
+ {key:'idcheck',label:'未入库查询',icon:<DatabaseOutlined aria-hidden/>,View:IdCheck},
+] as const;
+
+function Shell(){
+ const [authed,setAuthed]=useState<boolean|null>(null);
+ const [page,setPage]=useState<(typeof pages)[number]['key']>('grow');
+ useEffect(()=>{
+  api('/me').then(()=>setAuthed(true)).catch(()=>setAuthed(false));
+  const expired=()=>setAuthed(false);
+  window.addEventListener('session-expired',expired);
+  return ()=>window.removeEventListener('session-expired',expired);
+ },[]);
+ if(authed===null)return null;
+ if(!authed)return <Login onDone={()=>setAuthed(true)}/>;
+ const View=pages.find(item=>item.key===page)!.View;
+ return <div className="console-shell">
+  <aside className="console-rail"><Brand/>
+   <nav className="console-nav" aria-label="主导航">
+    {pages.map(item=><button key={item.key} aria-current={item.key===page?'page':undefined} onClick={()=>setPage(item.key)}>{item.icon}{item.label}</button>)}
+   </nav>
+  </aside>
+  <div className="console-main">
+   <header className="console-topbar"><Button type="text" icon={<LogoutOutlined aria-hidden/>} onClick={()=>api('/logout','POST').then(()=>setAuthed(false))}>退出</Button></header>
+   <main className="console-content"><View/></main>
+  </div>
+ </div>;
+}
+createRoot(document.getElementById('root')!).render(<ConfigProvider locale={zhCN} theme={{token:{
+ colorPrimary:'#1768b1',colorText:'#142439',colorBorder:'#d6e1eb',borderRadius:9,controlHeight:36,
+ fontFamily:'-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif',
+}}}><AntApp><FeedbackBridge/><Shell/></AntApp></ConfigProvider>);

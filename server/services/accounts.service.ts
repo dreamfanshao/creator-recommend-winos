@@ -12,6 +12,7 @@ import {JobsService} from './jobs.service';
 import {ProxiesService} from './proxies.service';
 import {Store} from './store';
 import {recoverFirstLogin} from './first-login-recovery';
+import {parseImportedCookies} from '../instagram/identity';
 
 @Injectable()
 export class AccountsService{
@@ -20,6 +21,7 @@ export class AccountsService{
   const rows=await this.store.query(`SELECT a.id,a.username,a.status,a.status_reason,a.source,a.country,a.timezone,a.registration_country,a.topic->>'themeLabel' AS topic,a.bit_profile_id IS NOT NULL AS has_profile,
    a.ever_logged_in,a.login_hold IS NOT NULL AS login_hold,a.warmup_started_on,a.ready_at,a.cooldown_until,a.last_session_at,a.session_saved_at,p.label AS proxy_label,p.status AS proxy_status,p.exit_ip AS proxy_exit_ip,p.id AS proxy_ref,h.name AS host,
    j.kind AS job_kind,j.state AS job_state,j.stage AS job_stage,j.stage_at AS job_stage_at,
+   EXISTS (SELECT 1 FROM account_days d WHERE d.account_id=a.id AND d.day=(now() AT TIME ZONE coalesce(a.timezone,'UTC'))::date AND d.restricted AND d.restriction='rate_limited') AS rate_limited_today,
    st.target_style AS style_label,st.seeds AS style_seeds,st.kind AS style_kind,rs.seeds AS run_seeds,rs.mode AS run_mode,
    (SELECT r.id FROM runs r WHERE r.state NOT IN ('completed','partial','failed','cancelled') AND r.account_ids ? a.id::text ORDER BY r.created_at DESC LIMIT 1) AS task_run
    FROM accounts a LEFT JOIN proxies p ON p.id=a.proxy_id LEFT JOIN hosts h ON h.id=a.host_id
@@ -74,12 +76,52 @@ export class AccountsService{
   // File order is kept (accounts are used top to bottom: created_at order); blank / whitespace-only lines are skipped.
   const rows=input.lines.split(/\r?\n/).map(l=>l.trim()).filter(Boolean);
   let creds;try{creds=parseDuckDelivery(rows.join('\n'),rows.length);}catch{throw new AppError('import_format','每行格式须为 用户名:密码:2FA密钥');}
-  let added=0,skipped=0;
+  let added=0,skipped=0;const existing:{username:string;status:string;reason:string|null}[]=[];
   for(const c of creds){
-   if((await this.store.query('SELECT 1 FROM accounts WHERE username=$1',[c.username.toLowerCase()])).length){skipped++;continue;}
+   // R104: say WHICH account already exists and in what state (a retired one is not listed on the accounts page)
+   const [had]=await this.store.query('SELECT username,status,status_reason FROM accounts WHERE username=$1',[c.username.toLowerCase()]);
+   if(had){skipped++;existing.push({username:maskUsername(had.username),status:had.status,reason:had.status_reason??null});continue;}
    await this.store.insertAccount({username:c.username,credentials:{username:c.username,password:c.password,totpSecret:c.twoFactor},source:'manual',registrationCountry:input.registrationCountry??null,country:input.country??null});added++;
   }
-  return {added,skipped};
+  return {added,skipped,...(existing.length?{existing}:{})};
+ }
+ /**
+  * R104 (user decision 2026-10-25: accounts editable on the page): a new password and / or 2FA secret for one account
+  * (the username never changes — it is the identity). Refused while a job uses the account; nothing is queued, no login
+  * happens, the status and the counters stay as they are (a login needs its own explicit action).
+  */
+ /**
+  * R115 (user decision 2026-10-27: "商家会给我cookie，能用cookie去登吗"): the supplier's session of a never-logged-in
+  * account, imported as cookies (JSON export or Cookie header), sealed like our own session backup. The next login of
+  * the account restores it and checks the identity — no password or 2FA code is typed (see SessionRunner.recoverLogin).
+  * Refused while a job runs, for a dead account, or once the account has logged in (its own backup is never replaced).
+  * Audited with the cookie names only (never values).
+  */
+ async importCookies(id:string,body:unknown){
+  const input=z.object({cookies:z.string().min(10).max(100_000),confirm:z.literal(true)}).strict().parse(body);
+  const a=await this.store.account(id);
+  if(['retired','credential_rejected'].includes(a.status))throw new AppError('account_state',`账号状态 ${a.status}，不能导入会话`,409);
+  if(a.ever_logged_in)throw new AppError('account_logged_in','账号已登录过：保留系统自己的会话备份，不导入外部 cookie',409);
+  const job=await this.jobs.active(id);
+  if(job)throw new AppError('account_busy',`账号有排队或进行中的任务（${job.kind}），请先取消再导入`,409);
+  const p=parseImportedCookies(input.cookies);
+  if(!p.ok)throw new AppError('cookies_invalid',`Cookie 无法使用：${p.reason}`,400);
+  await this.store.tx(async sql=>{
+   await sql.query('UPDATE accounts SET session_cipher=$2,session_saved_at=now(),updated_at=now() WHERE id=$1',[id,this.store.vault.seal(p.backup)]);
+   await sql.query("INSERT INTO account_history(id,account_id,action,snapshot) VALUES($1,$2,'session_imported',$3::jsonb)",[randomUUID(),id,JSON.stringify({source:'supplier',cookies:p.names,count:p.backup.cookies.length,at:new Date().toISOString()})]);
+  });
+  return {ok:true,cookies:p.backup.cookies.length,names:p.names,next:'下一次登录（账号页“登录”或任务首登）只恢复这份会话并核验本人，不输入密码或验证码'};
+ }
+ async update(id:string,body:unknown){
+  const input=z.object({password:z.string().min(1).max(256).optional(),totpSecret:z.string().trim().transform(v=>v.toUpperCase().replace(/\s+/g,'')).pipe(z.string().regex(/^[A-Z2-7]{16,128}={0,6}$/,'2FA 密钥须为 Base32（A–Z、2–7）')).optional()}).strict()
+   .refine(v=>v.password!==undefined||v.totpSecret!==undefined,'至少修改密码或 2FA 密钥其中一项').parse(body);
+  const a=await this.store.account(id);
+  const job=await this.jobs.active(id);
+  if(job)throw new AppError('account_busy',`账号有排队或进行中的任务（${job.kind}），请先取消再修改`,409);
+  const c=this.store.credentials(a as any);
+  await this.store.query('UPDATE accounts SET credentials_cipher=$2,updated_at=now() WHERE id=$1',[id,this.store.vault.seal({...c,...(input.password!==undefined?{password:input.password}:{}),...(input.totpSecret!==undefined?{totpSecret:input.totpSecret}:{})})]);
+  await this.store.query("INSERT INTO account_history(id,account_id,action,snapshot) VALUES($1,$2,'credentials_edited',$3::jsonb)",[randomUUID(),id,JSON.stringify({password:input.password!==undefined,totpSecret:input.totpSecret!==undefined,actor:'admin'})]);
+  return {ok:true};
  }
  async action(id:string,action:string){
   const a=await this.store.account(id);
@@ -128,12 +170,14 @@ export class AccountsService{
   * and the release itself is audited on every active run of the account.
   */
  private async clearCooldown(a:Awaited<ReturnType<Store['account']>>){
-  if(a.status!=='cooling')throw new AppError('not_cooling','账号不在冷却中');
   const today=dayIn(a.timezone??'UTC'),day=await this.store.day(a.id,today);
-  if(day.restricted&&day.restriction!=='rate_limited')throw new AppError('restriction_not_clearable',`今天的限制为 ${day.restriction}，不能人工解除`,409);
   const rateLimit=day.restricted&&day.restriction==='rate_limited';
+  // A previous manual restoration may already have restored warming/ready while leaving today's 429 flag set.
+  if(a.status!=='cooling'&&!(rateLimit&&['warming','ready','provisioned'].includes(a.status)))throw new AppError('not_cooling','账号不在冷却中，也没有可解除的今日限流');
+  if(await this.jobs.active(a.id)||this.jobs.inFlight(a.id))throw new AppError('account_busy','账号任务尚未结束，请稍后解除限制',409);
+  if(day.restricted&&day.restriction!=='rate_limited')throw new AppError('restriction_not_clearable',`今天的限制为 ${day.restriction}，不能人工解除`,409);
   if(rateLimit)await this.store.query('UPDATE account_days SET restricted=false WHERE account_id=$1 AND day=$2',[a.id,today]);// restriction text kept as history
-  const back=a.status_before_cooling==='logging_in'?'provisioned':(a.status_before_cooling as any)??'warming';
+  const back=a.status!=='cooling'?a.status:a.status_before_cooling==='logging_in'?'provisioned':(a.status_before_cooling as any)??'warming';
   await this.store.setStatus(a.id,back,rateLimit?'admin_clear_rate_limit':'admin_clear_cooldown',{cooldown_until:null});
   if(rateLimit){
    const runs=await this.store.query("SELECT id FROM runs WHERE account_ids @> $1::jsonb AND state NOT IN ('completed','partial','failed','cancelled')",[JSON.stringify([a.id])]);

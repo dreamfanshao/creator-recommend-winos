@@ -1,3 +1,4 @@
+import {log} from '../core/logger';
 import {isTargetClosed} from '../infra/connection-watch';
 import {AppError,RestrictionError,type RestrictionCode} from '../core/errors';
 import {generateTotp} from '../core/totp';
@@ -138,8 +139,11 @@ export const INSPECT_LOGIN_FORMS=`(() => {
  * visible user field and one visible password field; every login field in the form (hidden duplicates included)
  * must be empty; exactly one visible "Log in" button (not "Log in with Facebook", not a hidden submit input).
  * Anything else returns a reason and nothing is typed.
+ * R109: with prefilled, the chosen visible user / password fields may hold a value (the window stores the account and
+ * BitBrowser may fill it in); every other login field must still be empty, and the caller proceeds only when the two
+ * values are exactly this account's credentials (compared in the page, booleans only).
  */
-export function chooseLoginForm(forms:LoginFormInfo[]):LoginFormChoice{
+export function chooseLoginForm(forms:LoginFormInfo[],opts:{prefilled?:boolean}={}):LoginFormChoice{
  const userNames=LOGIN.userFieldNames as readonly string[],passNames=LOGIN.passFieldNames as readonly string[];
  const isUser=(f:LoginFieldInfo)=>userNames.includes(f.name)&&['text','email','tel'].includes(f.type);
  const isPass=(f:LoginFieldInfo)=>passNames.includes(f.name)&&f.type==='password';
@@ -150,7 +154,7 @@ export function chooseLoginForm(forms:LoginFormInfo[]):LoginFormChoice{
  const users=form.fields.filter(f=>f.visible&&isUser(f)),passes=form.fields.filter(f=>f.visible&&isPass(f));
  if(users.length!==1)return {ok:false,reason:'ambiguous_user_field'};
  if(passes.length!==1)return {ok:false,reason:'ambiguous_password_field'};
- if(form.fields.some(f=>!f.empty))return {ok:false,reason:'non_empty_login_field'};
+ if(form.fields.some(f=>!f.empty&&!(opts.prefilled&&f.visible&&((isUser(f)&&f.name===users[0].name)||(isPass(f)&&f.name===passes[0].name)))))return {ok:false,reason:'non_empty_login_field'};
  const submits=form.buttons.filter(b=>b.visible&&(b.kind==='button'||b.kind==='role_button')&&LOGIN.submit.test(b.label));
  if(submits.length!==1)return {ok:false,reason:submits.length?'ambiguous_submit':'no_submit'};
  return {ok:true,formIndex,userName:users[0].name,passName:passes[0].name};
@@ -184,7 +188,7 @@ async function loginSteps(ig:InstagramPage,creds:Credentials,hooks:LoginHooks,st
  step('open_root');if(page.url()!==URLS.home)await ig.goto(URLS.home);
  step('dismiss_dialogs');await ig.dismissKnownDialogs();
  const already=await snapshot(ig);if(already.loggedIn)return {ok:true};
- step('inspect_form');let choice=chooseLoginForm(await inspectLoginForms(ig));
+ step('inspect_form');let choice=chooseLoginForm(await inspectLoginForms(ig),{prefilled:true});
  if(!choice.ok&&choice.reason!=='no_login_form'){
   // A form exists but is ambiguous or pre-filled: stop. Navigating elsewhere must not be used to get around it.
   throw new AppError('login_form_unavailable',`首页登录表单不符合严格条件（${choice.reason}），未输入账号，也未改用其他登录页`);
@@ -193,13 +197,12 @@ async function loginSteps(ig:InstagramPage,creds:Credentials,hooks:LoginHooks,st
   const rootReason=choice.reason;
   step('fallback_login_page');try{await ig.goto(URLS.login);await ig.dismissKnownDialogs();}
   catch(e){if(e instanceof RestrictionError)throw e;throw new AppError('login_form_unavailable',`首页未找到唯一的空登录表单（${rootReason}），登录页也无法打开；未输入账号`);}
-  choice=chooseLoginForm(await inspectLoginForms(ig));
+  choice=chooseLoginForm(await inspectLoginForms(ig),{prefilled:true});
   if(!choice.ok)throw new AppError('login_form_unavailable',`未找到唯一的空登录表单（首页 ${rootReason}，登录页 ${choice.reason}）；未输入账号`);
  }
  step('locate_form');const form=page.locator('form').nth(choice.formIndex);
  const user=form.locator(`input[name="${choice.userName}"]:visible`),pass=form.locator(`input[name="${choice.passName}"]:visible`);
  if(await user.count()!==1||await pass.count()!==1)throw new AppError('login_form_unavailable','登录表单在定位时发生变化，未输入账号');
- if(await user.inputValue()!==''||await pass.inputValue()!=='')throw new AppError('login_form_not_empty','登录表单不是空的，未输入账号');
  const submit=form.getByRole('button',{name:LOGIN.submit});
  if(await submit.count()!==1)throw new AppError('login_form_unavailable','未找到唯一的登录按钮');
  await hooks.record('typing_credentials');
@@ -212,9 +215,16 @@ async function loginSteps(ig:InstagramPage,creds:Credentials,hooks:LoginHooks,st
   const userNode=await ig.human.hold(user,'username');held.push(userNode);
   const passNode=await ig.human.hold(pass,'password');held.push(passNode);
   const submitNode=await ig.human.hold(submit,'login_submit');held.push(submitNode);
-  if(!await ig.human.isEmpty(userNode,'username')||!await ig.human.isEmpty(passNode,'password'))throw new AppError('login_form_not_empty','登录表单不是空的，未输入账号');
-  step('type_username');await ig.human.type(userNode,creds.username,'username');await ig.human.pause(400,1100);
-  step('type_password');await ig.human.type(passNode,creds.password,'password');await ig.human.pause(600,1500);
+  if(await ig.human.isEmpty(userNode,'username')&&await ig.human.isEmpty(passNode,'password')){
+   step('type_username');await ig.human.type(userNode,creds.username,'username');await ig.human.pause(400,1100);
+   step('type_password');await ig.human.type(passNode,creds.password,'password');await ig.human.pause(600,1500);
+  }else{
+   // R109: the window's stored account was filled in by BitBrowser — accepted only when both fields hold exactly this
+   // account's credentials; anything else (another account, a partial fill) stops without typing or clearing.
+   if(!await ig.human.valueEquals(userNode,creds.username,'username')||!await ig.human.valueEquals(passNode,creds.password,'password'))
+    throw new AppError('login_form_not_empty','登录表单里已有内容，且不是本账号的账号和密码；未输入、未清空、未提交');
+   await hooks.record('credentials_prefilled');await ig.human.pause(600,1500);
+  }
   // A dropped key must never produce a wrong-credential verdict: compare in the page (boolean only) before submitting.
   step('verify_input');
   if(!await ig.human.valueEquals(userNode,creds.username,'username')||!await ig.human.valueEquals(passNode,creds.password,'password'))
@@ -302,7 +312,7 @@ export async function isConfirmedTotpPage(ig:Pick<InstagramPage,'page'>):Promise
 export const TOTP_DIAG_SCRIPT=`(() => {
  const vis=(el)=>{const r=el.getBoundingClientRect();const cs=getComputedStyle(el);return r.width>0&&r.height>0&&cs.visibility!=='hidden'&&cs.display!=='none';};
  const body=(document.body&&document.body.innerText)||'';
- const known=/^(?:Continue|Confirm|Submit|Next|Try another way|Back|继续|确认|提交)$/i;
+ const known=/^(?:Continue|Confirm|Submit|Next|Try another way|Back|继续|确认|提交|続行|確認|送信|次へ|別の方法を試す|戻る)$/i;
  return {path:${LOGIN.totpPath}.test(location.pathname)?'totp_path':/^\\/accounts\\/login/.test(location.pathname)?'login':location.pathname==='/'?'root':'other',
   readyState:document.readyState,forms:document.forms.length,dialogs:document.querySelectorAll('[role="dialog"]').length,bodyTextLength:body.length,
   inputs:Array.from(document.querySelectorAll('input')).slice(0,12).map(i=>({name:(i.getAttribute('name')||'').toLowerCase().slice(0,30),type:(i.getAttribute('type')||'text').toLowerCase(),visible:vis(i),inForm:!!i.closest('form'),empty:i.value===''})),
@@ -321,12 +331,30 @@ export async function totpDiag(ig:Pick<InstagramPage,'page'>):Promise<TotpDiag>{
 export const TOTP_RENDER_WAIT={ms:20_000,pollMs:1000};
 const RENDER_REASONS=['totp_page_unconfirmed','totp_input_missing','totp_continue_missing'];
 type TotpControls={input:Locator;confirm:Locator;kind:'legacy'|'auth_app'};
+/**
+ * R97 (user decision 2026-10-23, real accounts prj*** / 0fb35cbf: the 2FA URL reached, readyState complete, but the page
+ * stayed completely blank for the whole wait — no text, no form, no input): a still-blank 2FA page is reloaded in place
+ * ONCE (same URL; no password, no code), then waited for again. Anything rendered (even unexpected) is never reloaded.
+ */
+export const isBlankTotpPage=(d:TotpDiag)=>d.path==='totp_path'&&d.bodyTextLength===0&&d.forms===0&&Array.isArray(d.inputs)&&d.inputs.length===0&&Array.isArray(d.buttons)&&d.buttons.length===0;
 async function locateTotpControls(ig:InstagramPage):Promise<TotpControls|{reason:string;diag?:TotpDiag}>{
- const end=Date.now()+TOTP_RENDER_WAIT.ms;
+ let end=Date.now()+TOTP_RENDER_WAIT.ms,reloaded=false;
  for(;;){
   const r=await locateTotpControlsOnce(ig);
   if(!('reason' in r))return r;
-  if(!RENDER_REASONS.includes(r.reason)||Date.now()>=end)return {...r,diag:await totpDiag(ig)};
+  if(RENDER_REASONS.includes(r.reason)&&Date.now()>=end&&!reloaded){
+   const d=await totpDiag(ig);
+   if(isBlankTotpPage(d)){
+    reloaded=true;
+    log.warn('totp_blank_reload',{waitedMs:TOTP_RENDER_WAIT.ms});
+    try{await ig.page.reload({waitUntil:'domcontentloaded',timeout:30_000});}catch{return {...r,diag:{...await totpDiag(ig),blankReload:'failed'}};}
+    end=Date.now()+TOTP_RENDER_WAIT.ms;
+    await pollGuard(ig,String(await ig.page.evaluate(TOTP_PAGE_TEXT).catch(()=>'')));
+    continue;
+   }
+   return {...r,diag:d};
+  }
+  if(!RENDER_REASONS.includes(r.reason)||Date.now()>=end)return {...r,diag:{...await totpDiag(ig),...(reloaded?{blankReload:'done'}:{})}};
   await ig.page.waitForTimeout(TOTP_RENDER_WAIT.pollMs);
   await pollGuard(ig,String(await ig.page.evaluate(TOTP_PAGE_TEXT).catch(()=>'')));
  }
@@ -644,7 +672,7 @@ async function submitTotp(ig:InstagramPage,secret:string,now:()=>number,hooks:Lo
   const app=page.getByText(LOGIN.authApp).first();
   if(!await app.isVisible().catch(()=>false))return reject('totp_unavailable','未找到“身份验证应用”选项');
   await ig.human.click(app);await ig.human.pause(600,1200);
-  const next=page.getByRole('button',{name:/^(?:Continue|Next|继续|下一步)$/i});
+  const next=page.getByRole('button',{name:/^(?:Continue|Next|继续|下一步|続行|次へ)$/i});
   if(await next.count()===1){await ig.human.click(next);await ig.human.pause(1200,2500);}
  }
  const controls=await locateTotpControls(ig);
@@ -696,10 +724,10 @@ export async function dismissSaveLoginInfo(ig:InstagramPage):Promise<SavePromptR
  const onetap=()=>/^https:\/\/www\.instagram\.com\/accounts\/onetap(?:[/?#]|$)/.test(ig.page.url());
  if(!onetap())return {state:'not_shown'};
  await ig.guard(false);
- let target=ig.page.getByRole('button',{name:LOGIN.notNow,exact:true});
+ let target=ig.page.getByRole('button',{name:LOGIN.notNow});
  let count=await target.count();
  if(count!==1){
-  const byText=ig.page.getByText(LOGIN.notNow,{exact:true});const n=await byText.count();
+  const byText=ig.page.getByText(LOGIN.notNow);const n=await byText.count();
   if(n!==1)return {state:'unresolved',reason:count>1||n>1?'not_now_ambiguous':'not_now_missing'};
   target=byText;count=n;
  }

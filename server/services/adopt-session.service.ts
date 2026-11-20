@@ -2,6 +2,7 @@ import {Inject,Injectable} from '@nestjs/common';
 import {randomUUID} from 'node:crypto';
 import {z} from 'zod';
 import {AppError} from '../core/errors';
+import type {Sql} from '../core/db';
 import {dayIn,maskUsername} from '../core/util';
 import {TOTP_PENDING_REASONS} from '../domain/account-state';
 import {JobsService} from './jobs.service';
@@ -9,6 +10,7 @@ import {Store} from './store';
 import {acceptAdoptedSession} from './adopt-session-accept';
 
 const FINAL=['completed','partial','failed','cancelled'];
+const moveBody=z.object({fromAccountId:z.string().uuid(),confirm:z.literal(true)}).strict();
 const body=z.object({confirm:z.literal(true).optional(),
  /** Optional audit copy of a MANUAL training log (e.g. the 2026-10-21 browser run): stored as kind manual_evidence with
   *  success=false — visible in the account's training history, never counted as a training of any style. */
@@ -65,6 +67,61 @@ export class AdoptSessionService{
   }
   if(c.holdRun)await this.store.event(c.holdRun,'adopt',`${maskUsername(c.a.username)}：管理员发起“接纳手动恢复的会话”：只核验出口与本人身份，不输入任何凭据`,'warn',{accountId:c.a.id,jobId,action:'adopt_session'});
   return {ok:true,jobId};
+ }
+ /**
+  * R107 (real case 2026-10-26: the operator logged account tas into the BitBrowser window of account jal — both never
+  * logged in by the system, same proxy): the window moves to the account whose session it holds. One transaction: the
+  * receiving account takes the window (profile, host), the giving account loses it and goes back to 'new' (its proxy kept;
+  * a later provision makes it a new window). The receiving account's previous window is left in BitBrowser untouched
+  * (recorded in history). Nothing is logged in or verified here — the identity is checked afterwards by adopt-session.
+  */
+ private async movePlan(toId:string,fromId:string,sql:Sql=this.store){
+  if(toId===fromId)throw new AppError('invalid_request','两个账号相同',400);
+  const pick='SELECT id,username,status,status_reason,ever_logged_in,session_saved_at,proxy_id,host_id,bit_profile_id,profile_created_on,login_hold FROM accounts WHERE id=$1';
+  const [to]=await sql.query(pick,[toId]),[from]=await sql.query(pick,[fromId]);
+  if(!to||!from)throw new AppError('account_not_found','账号不存在',404);
+  const failures:string[]=[];
+  for(const a of [to,from]){
+   const who=maskUsername(a.username);
+   if(a.ever_logged_in||a.session_saved_at)failures.push(`${who} 已由系统登录过，不能移动窗口`);
+   if(!['new','provisioned'].includes(a.status))failures.push(`${who} 状态为 ${a.status}（只移动未登录、未进入登录流程的账号）`);
+   const [job]=await sql.query("SELECT kind FROM jobs WHERE account_id=$1 AND state IN ('queued','running') LIMIT 1",[a.id]);
+   if(job||this.jobs.inFlight(a.id))failures.push(`${who} 有排队或进行中的任务${job?`（${job.kind}）`:''}`);
+   const [run]=await sql.query('SELECT id FROM runs WHERE state <> ALL($1) AND account_ids ? $2 LIMIT 1',[FINAL,a.id]);
+   if(run)failures.push(`${who} 仍在未结束任务 ${String(run.id).slice(0,8)} 中`);
+   const holdRun=/^explore_training:([0-9a-f-]{36})$/.exec(a.login_hold??'')?.[1];
+   const [hr]=holdRun?await sql.query('SELECT state FROM runs WHERE id=$1',[holdRun]):[];
+   if(a.login_hold&&(!holdRun||(hr&&!FINAL.includes(hr.state))))failures.push(`${who} 有其它保留（${String(a.login_hold).split(':')[0]}）`);
+  }
+  if(!from.bit_profile_id||!from.host_id)failures.push(`${maskUsername(from.username)} 没有比特窗口`);
+  if(!from.proxy_id||from.proxy_id!==to.proxy_id)failures.push('两个账号不是同一个代理（窗口的出口必须和接收账号的代理一致）');
+  return {to,from,failures};
+ }
+ async moveWindowPreview(toId:string,input:unknown){
+  const {fromAccountId}=moveBody.partial({confirm:true}).parse(input??{});
+  const x=await this.movePlan(toId,fromAccountId);
+  return {ok:!x.failures.length,failures:x.failures,to:{id:x.to.id,username:maskUsername(x.to.username),status:x.to.status},from:{id:x.from.id,username:maskUsername(x.from.username),status:x.from.status},
+   consequences:[`${maskUsername(x.to.username)} 改用 ${maskUsername(x.from.username)} 的比特窗口（同一代理、同一宿主；窗口名不变）`,
+    `${maskUsername(x.from.username)} 解除这个窗口，回到“未建环境”（代理绑定保留），下次使用时新建窗口`,
+    `${maskUsername(x.to.username)} 原来的窗口保留在比特浏览器里，不删除、不再使用`,
+    '不登录、不核验；之后请对接收账号做“接纳手动会话”，核验窗口里确实是它本人']};
+ }
+ async moveWindow(toId:string,input:unknown){
+  const {fromAccountId}=moveBody.parse(input??{});
+  const first=await this.movePlan(toId,fromAccountId);
+  if(first.failures.length)throw new AppError('move_refused',`不能移动窗口：${first.failures.join('；')}`,409,{failures:first.failures});
+  return this.store.tx(async sql=>{
+   await sql.query('LOCK TABLE accounts,jobs,runs IN SHARE ROW EXCLUSIVE MODE');
+   const x=await this.movePlan(toId,fromAccountId,sql);
+   if(x.failures.length)throw new AppError('move_refused',`不能移动窗口：${x.failures.join('；')}`,409,{failures:x.failures});
+   if(JSON.stringify(x)!==JSON.stringify(first))throw new AppError('move_changed','检查期间账号发生变化，请重新预览',409);
+   const snap=(a:any)=>JSON.stringify({...a,username:undefined,actor:'admin',counterpart:a.id===x.to.id?x.from.id:x.to.id});
+   await sql.query("INSERT INTO account_history(id,account_id,action,snapshot) VALUES($1,$2,'window_moved_in',$3::jsonb)",[randomUUID(),x.to.id,snap(x.to)]);
+   await sql.query("INSERT INTO account_history(id,account_id,action,snapshot) VALUES($1,$2,'window_moved_out',$3::jsonb)",[randomUUID(),x.from.id,snap(x.from)]);
+   await sql.query("UPDATE accounts SET bit_profile_id=NULL,profile_created_on=NULL,status='new',status_reason='admin_window_moved_out',login_hold=NULL,updated_at=now() WHERE id=$1",[x.from.id]);
+   await sql.query("UPDATE accounts SET bit_profile_id=$2,host_id=$3,profile_created_on=$4,status='provisioned',status_reason='admin_window_moved_in',login_hold=NULL,updated_at=now() WHERE id=$1",[x.to.id,x.from.bit_profile_id,x.from.host_id,x.from.profile_created_on]);
+   return {ok:true,to:x.to.id,from:x.from.id,profileId:x.from.bit_profile_id,previousProfileId:x.to.bit_profile_id??null};
+  });
  }
  /** The job body (see acceptAdoptedSession). */
  accept(accountId:string,runId:string|null,today:string){return acceptAdoptedSession(this.store,accountId,runId,today);}

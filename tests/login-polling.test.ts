@@ -38,10 +38,14 @@ type Fake={forms:LoginFormInfo[];onSubmit:(n:number)=>After;latency?:number;drop
  /** Where a navigation to the home page lands (e.g. the full-page onetap prompt of an existing session). */
  homeRedirect?:string;
  /** What the in-page viewer reader (VIEWER_RECORDS_SRC) reports on this page. */
- viewer?:{source:string;usernameMatches:boolean;idMatches:boolean}[]};
+ viewer?:{source:string;usernameMatches:boolean;idMatches:boolean}[];
+ /** R109: values already in the fields when the page opens (BitBrowser filling in the window's stored account). */
+ prefill?:Record<string,string>};
+/** R113: a name pattern that accepts "Not now" (now also the Japanese wording) is keyed as the plain label */
+const label=(n:unknown)=>n instanceof RegExp&&n.test('Not now')?'Not now':String(n);
 function fakeBrowser(o:Fake){
  const st={url:o.url??'https://www.instagram.com/',text:o.text??'',apiCalls:0,notNowCount:o.notNowCount??1,totpControls:o.totpControls??{inputs:[{name:'',inForm:true,empty:true}],buttons:['Continue','Try another way']} as TotpControlsInfo,area:'',totp:false,loggedIn:!!o.loggedIn,cookieWrites:0,breakCookies:false,submits:0,last:'',focus:'',
-  typed:{} as Record<string,string>,gotos:[] as string[],moves:0,inserts:0,insertTexts:0,codeKeys:0,backspaces:0,handles:0,handleEvals:0,locEvals:0,log:[] as string[]};
+  typed:{...(o.prefill??{})} as Record<string,string>,gotos:[] as string[],moves:0,inserts:0,insertTexts:0,codeKeys:0,backspaces:0,handles:0,handleEvals:0,locEvals:0,log:[] as string[]};
  const cost=async()=>{clock.t+=o.latency??0;};
  const listeners:((r:any)=>void)[]=[];
  const emit=(url:string,status:number)=>listeners.forEach(l=>l({url:()=>url,status:()=>status,headers:()=>({}),request:()=>({method:()=>'POST',resourceType:()=>'xhr'}),json:async()=>({})}));
@@ -70,12 +74,12 @@ function fakeBrowser(o:Fake){
     if(!src.includes('isConnected'))throw new Error('unexpected handle evaluate');
     if(typeof arg==='string')return {connected:true,focused:st.focus===sel,ok:(st.typed[sel]??'')===arg,length:(st.typed[sel]??'').length};
     return {connected:true,focused:st.focus===sel};}};},
-   nth:()=>loc(sel),first:()=>loc(sel),locator:(s:string)=>loc(s),getByRole:(_r:string,opt:any)=>loc('role:'+String(opt?.name)),getByText:(t:any)=>loc('text:'+String(t))};
+   nth:()=>loc(sel),first:()=>loc(sel),locator:(s:string)=>loc(s),getByRole:(_r:string,opt:any)=>loc('role:'+label(opt?.name)),getByText:(t:any)=>loc('text:'+label(t))};
   l.filter=()=>({...l,count:async()=>0});
   return l;
  };
  const page:any={
-  url:()=>st.url,isClosed:()=>false,on:(_e:string,l:any)=>listeners.push(l),off:()=>{},locator:loc,getByRole:(_r:string,opt:any)=>loc('role:'+String(opt?.name)),getByText:(t:any)=>loc('text:'+String(t)),
+  url:()=>st.url,isClosed:()=>false,on:(_e:string,l:any)=>listeners.push(l),off:()=>{},locator:loc,getByRole:(_r:string,opt:any)=>loc('role:'+label(opt?.name)),getByText:(t:any)=>loc('text:'+label(t)),
   waitForTimeout:async(ms:number)=>{clock.t+=ms;},waitForURL:async()=>{},
   goto:async(u:string)=>{st.gotos.push(u);st.url=u==='https://www.instagram.com/'&&o.homeRedirect?o.homeRedirect:u;if(st.url===o.homeRedirect)st.log.push('home_redirect');return {ok:()=>true};},
   context:()=>context,
@@ -137,13 +141,38 @@ test('SMS-default 2FA page (code input + "we sent to …42") is the TOTP step, n
  assert.equal(classifyLoginState({url:'https://www.instagram.com/',text:'Enter the code we sent to +1 *** **42',hasTotpInput:false,hasLoginForm:false,loggedIn:false}),'phone_verification');
 });
 
-test('strict-form failures stop on the root page: no /accounts/login/ detour around a filled or ambiguous form',async()=>{
- for(const forms of [[{...NEW_FORM,fields:[{...NEW_FORM.fields[0],empty:false},NEW_FORM.fields[1]]}],[NEW_FORM,NEW_FORM]]){
+test('strict-form failures stop on the root page: no /accounts/login/ detour around a filled hidden field or an ambiguous form',async()=>{
+ for(const forms of [[{...NEW_FORM,fields:[...NEW_FORM.fields,{name:'pass',type:'password',visible:false,empty:false}]}],[NEW_FORM,NEW_FORM]]){
   const b=fakeBrowser({forms,onSubmit:()=>({})});
   const ig=new InstagramPage(b.page,Date.now()+60_000);
   await assert.rejects(loginWithPassword(ig,CREDS,{record:async()=>{}}),(e:any)=>e.code==='login_form_unavailable'&&/未改用其他登录页/.test(e.message));
   assert.deepEqual(b.st.gotos,[],'already on root: no navigation at all');assert.deepEqual(b.st.typed,{});
  }
+});
+
+// R109: the window stores the account; BitBrowser may fill it into the visible fields before we look.
+const FILLED_FORM:LoginFormInfo={...NEW_FORM,fields:NEW_FORM.fields.map(x=>({...x,empty:false}))};
+const U='input[name="email"]:visible',P='input[name="pass"]:visible';
+test('R109: fields prefilled with exactly this account\'s credentials → nothing typed, one submission',async()=>{
+ await withClock(async()=>{
+  const b=fakeBrowser({forms:[FILLED_FORM],prefill:{[U]:CREDS.username,[P]:CREDS.password},onSubmit:()=>({loggedIn:true})});
+  const stages:string[]=[];
+  await loginWithPassword(new InstagramPage(b.page,Date.now()+8*60_000),CREDS,{record:async s=>{stages.push(s);}}).catch(()=>null);
+  assert.equal(b.st.submits,1,'submitted once');
+  assert.deepEqual(b.st.typed,{[U]:CREDS.username,[P]:CREDS.password},'no key was typed into the fields');
+  assert.ok(stages.includes('credentials_prefilled'),'the prefill is recorded');
+  assert.deepEqual(b.st.gotos,[]);
+ });
+});
+test('R109: fields prefilled with anything else (another account, a partial fill) → login_form_not_empty; nothing typed, cleared or submitted',async()=>{
+ await withClock(async()=>{
+  for(const prefill of [{[U]:'someone_else',[P]:CREDS.password},{[U]:CREDS.username,[P]:'other-pw'},{[U]:CREDS.username}]){
+   const forms=[{...NEW_FORM,fields:[{...NEW_FORM.fields[0],empty:false},{...NEW_FORM.fields[1],empty:!prefill[P]}]}];
+   const b=fakeBrowser({forms,prefill,onSubmit:()=>({loggedIn:true})});
+   await assert.rejects(loginWithPassword(new InstagramPage(b.page,Date.now()+8*60_000),CREDS,{record:async()=>{}}),(e:any)=>e.code==='login_form_not_empty',JSON.stringify(Object.keys(prefill)));
+   assert.equal(b.st.submits,0);assert.deepEqual(b.st.typed,prefill,'values untouched');assert.equal(b.st.backspaces,0);
+  }
+ });
 });
 
 test('a business 429 while waiting for the credential result is a RestrictionError, after exactly one submission',async()=>{
@@ -179,7 +208,7 @@ test('a business 429 while waiting for the TOTP result is a RestrictionError; th
  });
 });
 
-test('session: no verdict within 60 s → cooling (login_unconfirmed), not credential_rejected; proxy kept',async()=>{
+test('session: no verdict within 60 s → no cooling (R98), reason login_unconfirmed, not credential_rejected; proxy kept',async()=>{
  await withClock(async()=>{
   const d=new Database('embedded',':memory:');await d.init();const store=new Store(d as unknown as DbService);
   const host=randomUUID(),proxy=randomUUID(),account=randomUUID();
@@ -191,7 +220,8 @@ test('session: no verdict within 60 s → cooling (login_unconfirmed), not crede
   const runner=new SessionRunner(store,{acquire:async()=>({page:b.page,context:b.page.context(),release:()=>{}}),closeProfile:async()=>{}} as any,new ProxiesService(store));
   await assert.rejects(runner.run(account,{kind:'login',minutes:8},async()=>({})),(e:any)=>e.code==='login_unconfirmed');
   const a=await store.account(account);
-  assert.equal(a.status,'cooling');assert.equal(a.status_reason,'login_unconfirmed');assert.equal(a.status_before_cooling,'provisioned');
+  // R98 (user decision 2026-10-23): no cooling — the account stays usable (provisioned), the reason is kept as evidence
+  assert.equal(a.status,'provisioned');assert.equal(a.status_reason,'login_unconfirmed');assert.equal(a.cooldown_until,null);
   assert.equal((await store.proxy(proxy)).account_id,account,'proxy is not released');
   assert.equal(b.st.submits,1);
   const [day]=await store.query('SELECT logins,login_attempts FROM account_days WHERE account_id=$1',[account]);
@@ -400,7 +430,7 @@ test('TOTP: locally late before pressing → only our unsubmitted code is remove
  });
 });
 
-test('TOTP: late twice → totp_window_missed (no Confirm press); the session cools down, never credential_rejected',async()=>{
+test('TOTP: late twice → totp_window_missed (no Confirm press); no cooling (R98), never credential_rejected',async()=>{
  await withClock(async()=>{
   const {d,store,account}=await sessionDb();
   const b=fakeBrowser({forms:[NEW_FORM],latency:700,onSubmit:()=>TOTP_PAGE,onInsert:()=>{clock.t+=40_000;}});
@@ -408,7 +438,7 @@ test('TOTP: late twice → totp_window_missed (no Confirm press); the session co
   await assert.rejects(runner.run(account,{kind:'login',minutes:30},async()=>({})),(e:any)=>e.code==='totp_window_missed');
   assert.equal(b.st.submits,1,'only the credential submit; the code was never pressed');assert.equal(b.st.backspaces,12);
   const a=await store.account(account);
-  assert.deepEqual({status:a.status,reason:a.status_reason},{status:'cooling',reason:'totp_window_missed'});
+  assert.deepEqual({status:a.status,reason:a.status_reason,cool:a.cooldown_until},{status:'provisioned',reason:'totp_window_missed',cool:null},'R98: no cooling');
   assert.equal((await store.proxy((a as any).proxy_id)).account_id,account,'proxy kept');
   await d.close();
  });
@@ -578,9 +608,8 @@ test('unrecognised 2FA controls: no code typed, page KEPT (not parked), day mark
   assert.equal(b.st.submits,1,'password only');assert.equal(b.st.inserts,0);
   assert.ok(!b.st.gotos.includes('about:blank'),'the confirmed 2FA page is kept');
   assert.deepEqual(await dayRow(store,account),{logins:1,login_attempts:1,totp_submits:0,totp_pending:true});
-  const a=await store.account(account);assert.deepEqual({status:a.status,reason:a.status_reason},{status:'cooling',reason:'totp_form_unrecognized'});
-  // A human clears the cool-down the same day; the page is now recognisable. Continue — no navigation, no credentials.
-  await store.query("UPDATE accounts SET status='provisioned',cooldown_until=NULL WHERE id=$1",[account]);
+  const a=await store.account(account);assert.deepEqual({status:a.status,reason:a.status_reason,cool:a.cooldown_until},{status:'provisioned',reason:'totp_form_unrecognized',cool:null},'R98: no cooling');
+  // The page is now recognisable. A later job continues there — no navigation, no credentials (no cool-down to clear).
   b.st.totpControls={inputs:[{name:'',inForm:true,empty:true}],buttons:['Continue','Try another way']};
   const typedBefore=JSON.stringify(Object.keys(b.st.typed)),gotosBefore=b.st.gotos.length;
   await runnerFor(store,b).run(account,{kind:'login',minutes:8},async()=>({}));
@@ -922,4 +951,65 @@ test('R46: a successful (explicit) first login ends the admin login hold, so the
   assert.equal((await store.account(account)).login_hold,'admin_reassign:test','no successful login → the hold stays');
   await d.close();
  });
+});
+
+// ---------- R115 (user decision 2026-10-27: "商家会给我cookie，能用cookie去登吗"): the supplier's session ----------
+import {parseImportedCookies} from '../server/instagram/identity';
+test('R115: supplier cookies are read from a JSON export or a Cookie header; sessionid and a numeric ds_user_id are required',()=>{
+ const now=Date.parse('2026-10-27T06:00:00Z');
+ const json=JSON.stringify([{name:'sessionid',value:'42%3Aabc',domain:'.instagram.com',path:'/',expirationDate:1800000000,httpOnly:true,secure:true,sameSite:'no_restriction'},
+  {name:'ds_user_id',value:'42',domain:'.instagram.com'},{name:'csrftoken',value:'tok',domain:'.instagram.com',sameSite:'lax'},{name:'c_user',value:'9',domain:'.facebook.com'}]);
+ const a=parseImportedCookies(json,now);assert.ok(a.ok);
+ if(a.ok){assert.equal(a.backup.userId,'42');assert.deepEqual(a.names,['csrftoken','ds_user_id','sessionid'],'other domains dropped');
+  const s=a.backup.cookies.find(c=>c.name==='sessionid')!;assert.equal(s.expires,1800000000);assert.equal(s.sameSite,'None');assert.equal(s.httpOnly,true);
+  assert.equal(a.backup.cookies.find(c=>c.name==='csrftoken')!.sameSite,'Lax');}
+ const h=parseImportedCookies('Cookie: sessionid=42%3Aabc; ds_user_id=42; csrftoken=tok; mid=xyz',now);assert.ok(h.ok);
+ if(h.ok){assert.equal(h.backup.cookies.length,4);assert.ok(h.backup.cookies.every(c=>c.domain==='.instagram.com'&&c.secure));}
+ for(const [bad,why] of [['ds_user_id=42; csrftoken=t','没有 sessionid'],['sessionid=x; ds_user_id=abc','ds_user_id'],['[{"oops"','JSON'],['{"x":1}','cookie 列表']] as const){
+  const r=parseImportedCookies(bad,now);assert.equal(r.ok,false,bad);if(!r.ok)assert.match(r.reason,new RegExp(why));}
+});
+
+async function importedDb(){
+ const db=await sessionDb();
+ const p=parseImportedCookies('sessionid=42%3Aabc; ds_user_id=42; csrftoken=tok');assert.ok(p.ok);
+ if(p.ok)await db.store.query('UPDATE accounts SET session_cipher=$2,session_saved_at=now() WHERE id=$1',[db.account,db.store.vault.seal(p.backup)]);
+ return db;
+}
+test('R115: a never-logged-in account with the imported session logs in by restoring it and checking the identity — no password, no code',async()=>{
+ await withClock(async()=>{
+  const {d,store,account}=await importedDb();
+  const b=fakeBrowser({forms:[NEW_FORM],viewer:[{source:'polaris_viewer',usernameMatches:true,idMatches:true}],onSubmit:()=>({})});
+  const ctx=b.page.context();ctx.addCookies=async()=>{b.st.cookieWrites++;b.st.loggedIn=true;};
+  const runner=new SessionRunner(store,{acquire:async()=>({page:b.page,context:ctx,release:()=>{}}),closeProfile:async()=>{}} as any,new ProxiesService(store));
+  await runner.run(account,{kind:'login',minutes:8},async()=>({}));
+  assert.equal(b.st.cookieWrites,1,'the imported session restored once');
+  assert.equal(b.st.submits,0);assert.deepEqual(b.st.typed,{},'nothing typed');
+  const a=await store.account(account);assert.equal(a.ever_logged_in,true);assert.equal(a.status,'warming');assert.equal(a.status_reason,'supplier_session_ok');
+  const [day]=await store.query('SELECT coalesce(sum(logins),0)::int AS logins FROM account_days WHERE account_id=$1',[account]);assert.equal(day.logins,0,'no password submission counted');
+  await d.close();
+ });
+});
+test('R115: an imported session that does not log in stops — never a fallback to the password',async()=>{
+ await withClock(async()=>{
+  const {d,store,account}=await importedDb();
+  const b=fakeBrowser({forms:[NEW_FORM],onSubmit:()=>({})});// addCookies does not log in (expired cookie)
+  const runner=new SessionRunner(store,{acquire:async()=>({page:b.page,context:b.page.context(),release:()=>{}}),closeProfile:async()=>{}} as any,new ProxiesService(store));
+  await assert.rejects(runner.run(account,{kind:'login',minutes:8},async()=>({})),(e:any)=>e.code==='imported_session_rejected');
+  assert.equal(b.st.submits,0);assert.deepEqual(b.st.typed,{});
+  const a=await store.account(account);assert.equal(a.ever_logged_in,false);
+  await d.close();
+ });
+});
+test('R115: import refused for an account that logged in before or has a job; audited with cookie names only',async()=>{
+ const {d,store,account}=await sessionDb('provisioned','Asia/Tokyo');
+ const jobs=new JobsService(store,{execute:async()=>({})});
+ const svc=new AccountsService(store,jobs,{} as any,new ProxiesService(store));
+ const r=await svc.importCookies(account,{cookies:'sessionid=42%3Aabc; ds_user_id=42',confirm:true});
+ assert.deepEqual(r.names,['ds_user_id','sessionid']);
+ const [h]=await store.query("SELECT snapshot FROM account_history WHERE account_id=$1 AND action='session_imported'",[account]);
+ assert.deepEqual(h.snapshot.cookies,['ds_user_id','sessionid']);assert.ok(!JSON.stringify(h.snapshot).includes('abc'),'no values in the audit');
+ await assert.rejects(svc.importCookies(account,{cookies:'ds_user_id=42; x=1',confirm:true}),(e:any)=>e.code==='cookies_invalid');
+ await store.query('UPDATE accounts SET ever_logged_in=true WHERE id=$1',[account]);
+ await assert.rejects(svc.importCookies(account,{cookies:'sessionid=42%3Aabc; ds_user_id=42',confirm:true}),(e:any)=>e.code==='account_logged_in');
+ await d.close();
 });

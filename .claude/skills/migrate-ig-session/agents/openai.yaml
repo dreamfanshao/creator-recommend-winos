@@ -1,0 +1,4 @@
+interface:
+  display_name: "单账号登录态迁移"
+  short_description: "将一个 CloakDeck 账号的 Instagram 登录态迁到服务器并验证持久保存"
+  default_prompt: "使用 $migrate-ig-session 将指定账号的 Instagram 登录态迁移到服务器，每次只处理一个账号。"

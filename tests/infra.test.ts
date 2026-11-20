@@ -28,6 +28,11 @@ test('BitBrowser profile payload pins proxy, timezone and language (never IP-der
  assert.equal(p.proxyMethod,2);assert.equal(p.proxyType,'socks5');assert.equal(p.port,'1080');
  assert.equal(p.browserFingerPrint.isIpCreateTimeZone,false);assert.equal(p.browserFingerPrint.timeZone,'America/New_York');
  assert.equal(p.browserFingerPrint.languages,'en-US');assert.equal(p.browserFingerPrint.webRTC,'2');
+ // R109: a random fingerprint once at creation (not per launch); no platform account unless one is given
+ assert.equal(p.isRandomFinger,true);assert.equal(p.randomFingerprint,false);assert.equal((p as any).platform,undefined);assert.equal((p as any).userName,undefined);
+ const q=profilePayload({name:'ig',remark:'r',proxy:{protocol:'socks5',host:'1.2.3.4',port:1080,username:'u',password:'p'},timezone:'UTC',locale:'en-US',coreVersion:'130',login:{userName:'acc',password:'pw',totpSecret:'JBSWY3DPEHPK3PXP'}}) as any;
+ assert.deepEqual({platform:q.platform,userName:q.userName,password:q.password,faSecretKey:q.faSecretKey},{platform:'https://www.instagram.com/',userName:'acc',password:'pw',faSecretKey:'JBSWY3DPEHPK3PXP'});
+ assert.equal('faSecretKey' in (profilePayload({name:'ig',remark:'r',proxy:{protocol:'socks5',host:'h',port:1,username:'',password:''},timezone:'UTC',locale:'en-US',coreVersion:'130',login:{userName:'acc',password:'pw',totpSecret:''}}) as any),false,'no 2FA key → no field');
 });
 
 test('BitBrowser client: envelope, rejections, auth header and open receipt validation',async()=>{

@@ -1,6 +1,6 @@
 import {cleanText,evidenceFor,type ProfileEvidenceItem,type ProfileFacts,type ProfileReadResult} from '../ai/profile-evidence';
 import {AppError,RestrictionError} from '../core/errors';
-import {ABOUT,URLS} from './selectors';
+import {ABOUT,PRIVATE_TEXT_SRC,URLS} from './selectors';
 import type {InstagramPage} from './web-page';
 
 /**
@@ -14,16 +14,18 @@ export const PROFILE_HEADER_SRC=`(arg) => {
  const own=Array.from(document.querySelectorAll('header')).filter(visible)
   .filter(h=>Array.from(h.querySelectorAll('h2')).some(x=>visible(x)&&(x.innerText||'').trim().toLowerCase()===arg.username));
  const main=document.querySelector('main');
- const privateText=/this account is private/i.test(((main&&main.innerText)||'').slice(0,6000));
+ const privateText=new RegExp(arg.privateText||'this account is private','i').test(((main&&main.innerText)||'').slice(0,6000));
  return {headers:own.length,text:own.length===1?(own[0].innerText||'').slice(0,4000):'',privateText};
 }`;
-const headerScript=(username:string)=>`(${PROFILE_HEADER_SRC})(${JSON.stringify({username})})`;
+const headerScript=(username:string)=>`(${PROFILE_HEADER_SRC})(${JSON.stringify({username,privateText:PRIVATE_TEXT_SRC})})`;
 
 /** Control labels inside the header that are not profile text. */
-const CONTROL_LINE=/^(?:Follow|Following|Requested|Follow Back|Message|Options|Similar accounts|Highlights)$/i;
+const CONTROL_LINE=/^(?:Follow|Following|Requested|Follow Back|Message|Options|Similar accounts|Highlights|フォロー|フォロー中|リクエスト済み|フォローバックする|メッセージ|オプション|同じようなアカウント|続きを読む)$/i;
 /** "1,559 posts" → 1559; an abbreviated count ("347K followers") is NOT an exact number → null (display text kept). */
 export function parseHeaderCount(line:string,label:'posts'|'followers'|'following'):{text:string;value:number|null}|null{
- const m=new RegExp(`^([\\d.,]+[KMB]?)\\s+${label==='posts'?'posts?':label==='followers'?'followers?':'following'}$`,'i').exec(line.trim());
+ // R116: the Japanese header writes "投稿1022件", "フォロワー115.4万人", "フォロー中422人"
+ const ja={posts:/^投稿([\d.,]+万?)件$/,followers:/^フォロワー([\d.,]+万?)人$/,following:/^フォロー中([\d.,]+万?)人$/}[label];
+ const m=new RegExp(`^([\\d.,]+[KMB]?)\\s+${label==='posts'?'posts?':label==='followers'?'followers?':'following'}$`,'i').exec(line.trim())??ja.exec(line.trim());
  if(!m)return null;
  const exact=/^\d{1,3}(?:,\d{3})*$|^\d+$/.test(m[1]);
  return {text:line.trim(),value:exact?Number(m[1].replace(/,/g,'')):null};
@@ -110,7 +112,7 @@ export async function readAboutCountry(ig:InstagramPage,username:string):Promise
  if(new URL(ig.page.url()).pathname.toLowerCase()!==`/${username.toLowerCase()}/`)await ig.goto(URLS.profile(username));
  const header=ig.page.locator('header').filter({has:ig.page.locator('h2',{hasText:new RegExp(`^${username.replace(/[.]/g,'\\.')}$`,'i')})});
  if(await header.count()!==1)return null;
- const more=header.getByRole('button',{name:/^(?:Options|More options|更多选项)$/i});
+ const more=header.getByRole('button',{name:/^(?:Options|More options|更多选项|オプション|その他のオプション)$/i});
  if(await more.count()!==1)return null;
  await ig.human.click(more);await ig.human.pause(800,1500);
  await ig.guard(false);

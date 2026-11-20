@@ -6,6 +6,7 @@ import {AppError,errorMessage} from '../core/errors';
 import {log} from '../core/logger';
 import {dayIn,isTimezone,maskUsername} from '../core/util';
 import type {CreatorProfile,SeedSample} from '../ai/creator-intelligence';
+import {styleCardInput} from '../ai/explore-training-intelligence';
 import {validateSeedLinks,type ProfileEvidence} from '../ai/profile-evidence';
 import {inActiveWindow} from '../domain/schedule';
 import {feedQuota} from '../domain/pacing';
@@ -49,6 +50,8 @@ export const runInput=z.object({
  quickInteractions:z.boolean().default(false),
  /** R35 (admin UI only): reuse the already read seed evidence/profile/samples of another run with the same seeds. */
  reuseSeedsFrom:z.string().uuid().optional(),
+ /** R101 ('explore', no seeds): the style card as the admin preview showed / corrected it; left out → made from `request`. */
+ styleCard:styleCardInput.optional(),
  rules:z.object({excludedUsernames:z.array(z.string().max(30)).max(200).optional(),excludedUsernameKeywords:z.array(z.string().max(30)).max(50).optional()}).strict().optional(),
 }).strict().refine(r=>r.request.length>=3||r.seeds.length>=2,'请填写需求描述（≥3 字）或至少 2 个参考主页');
 export type RunRequest=z.infer<typeof runInput>;
@@ -120,6 +123,7 @@ export class RunsService{
   if(request.quickInteractions&&request.mode!=='quick')throw new AppError('invalid_request','互动授权仅用于快速模式');
   if(request.interactions!==undefined&&request.mode!=='explore')throw new AppError('invalid_request','interactions 仅用于 explore 模式');
   if(request.mode!=='explore'){
+   if(request.styleCard)throw new AppError('invalid_request','styleCard 仅用于 explore 一句话模式');
    if(request.via||request.minutes)throw new AppError('invalid_request','via / minutes 仅用于 explore 模式');
    request.target??=20;
    if(request.target>200)throw new AppError('invalid_request','此模式目标人数最多 200');
@@ -127,12 +131,14 @@ export class RunsService{
   if(request.mode==='explore'){
    if(!this.explore)throw new AppError('mode_unavailable','获取推荐（训练 + 评分）服务未启用',503);
    if(request.target==null&&!request.minutes)request.target=20;// no stop condition given → the old default count
-   if(request.seeds.length<2)throw new AppError('invalid_request','获取推荐需要至少 2 个参考主页（用于训练风格和评分）');
+   // R101 (user decision 2026-10-24): no seeds = the one-sentence mode (style + country in the request text)
+   if(request.seeds.length===1)throw new AppError('invalid_request','参考主页至少 2 个；不填参考主页则按需求描述（一句话：风格 + 国家）训练');
+   if(!request.seeds.length&&request.request.length<3)throw new AppError('invalid_request','一句话模式需要需求描述（风格 + 国家，至少 3 个字）');
    if(request.country)throw new AppError('invalid_request','此模式暂不支持按国家筛选；没有国家要求时请留空（不会按代理国家推断）');
    if(request.skipWarmup||request.reuseSeedsFrom)throw new AppError('invalid_request','此模式不使用“跳过养号/复用参考主页证据”');
    if(apiKeyId&&request.idempotencyKey){const [x]=await this.store.query('SELECT id FROM runs WHERE api_key_id=$1 AND idempotency_key=$2',[apiKeyId,request.idempotencyKey]);if(x)return this.get(x.id);}
    if(apiKeyId){const [c]=await this.store.query(`SELECT count(*)::int AS n FROM runs WHERE api_key_id=$1 AND state <> ALL($2)`,[apiKeyId,FINAL]);if(c.n>=5)throw new AppError('too_many_runs','同一 API Key 最多 5 个进行中的任务',429);}
-   const rep=await this.explore.create({seeds:request.seeds,account:{mode:'auto'},interactions:request.interactions??true,recommend:{...(request.target!=null?{target:request.target}:{}),...(request.minutes?{minutes:request.minutes}:{}),via:request.via??'explore'},confirm:true},{source,apiKeyId,idempotencyKey:request.idempotencyKey??null,webhookUrl:request.webhookUrl??null,request:request.request});
+   const rep=await this.explore.create({seeds:request.seeds,...(request.seeds.length?{}:{request:request.request,...(request.styleCard?{styleCard:request.styleCard}:{})}),account:{mode:'auto'},interactions:request.interactions??true,recommend:{...(request.target!=null?{target:request.target}:{}),...(request.minutes?{minutes:request.minutes}:{}),via:request.via??'explore'},confirm:true},{source,apiKeyId,idempotencyKey:request.idempotencyKey??null,webhookUrl:request.webhookUrl??null,request:request.request});
    return this.get(rep.run.id);
   }
   let reuse:{profile:any;seed_evidence:any;seed_samples:any}|null=null;

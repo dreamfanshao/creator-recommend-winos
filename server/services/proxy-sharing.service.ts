@@ -7,7 +7,8 @@ import {maskUsername} from '../core/util';
 import {Store} from './store';
 
 /** R60: the highest number of accounts one explicitly configured proxy may serve. */
-export const MAX_SHARE_LIMIT=5;
+/** R95 (user decision 2026-10-23: "ip登录上限到6个账号"): was 5 */
+export const MAX_SHARE_LIMIT=6;
 const body=z.object({shareLimit:z.number().int().min(1).max(MAX_SHARE_LIMIT),parallel:z.boolean().default(false),confirm:z.literal(true).optional()}).strict()
  .refine(b=>!b.parallel||b.shareLimit>1,'并行会话只用于可服务多个账号的代理（shareLimit>1）');
 

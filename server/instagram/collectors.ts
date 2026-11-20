@@ -162,7 +162,7 @@ export function parsePeopleRows(rows:{username:string;text:string}[]):WebCandida
  const at=new Date().toISOString();
  return rows.filter(r=>isUsername(r.username)&&!RESERVED.has(r.username)).map(r=>{
   const lines=r.text.split('\n').map(s=>s.trim()).filter(Boolean),i=lines.findIndex(l=>l.toLowerCase()===r.username);
-  return {username:r.username,fullName:(i>=0?lines[i+1]??'':'').slice(0,120),isVerified:false,following:/^(?:Following|已关注)$/m.test(r.text)?true:null,source:'people' as const,label:'people',
+  return {username:r.username,fullName:(i>=0?lines[i+1]??'':'').slice(0,120),isVerified:false,following:/^(?:Following|已关注|フォロー中)$/m.test(r.text)?true:null,source:'people' as const,label:'people',
    mediaCode:null,mediaId:null,mediaType:null,caption:'',coverUrl:null,likes:null,comments:null,paidPartnership:false,observedAt:at};
  }).filter(c=>c.following!==true);
 }

@@ -222,7 +222,15 @@ export class DuckHttpClient implements DuckClient {
 export function parseDuckDelivery(raw:string,expected:number) {
   const lines=raw.trim().split(/\r?\n/).filter(Boolean);if(lines.length!==expected||raw.length>65536)throw new DuckError('delivery_count');
   const usernames=new Set<string>();return lines.map(line=>{
-    const parts=line.split(':');if(parts.length!==3)throw new DuckError('delivery_format');
+    // R96 (real 2026-10-23, order cbb53d38, product 1541698268705089538): another product delivers
+    // "username|password|2FA|||||" — exactly three non-empty fields, then only empty ones; never anything merged.
+    const piped=line.split('|');
+    const pipedOk=piped.length>=3&&piped.length<=8&&piped.slice(0,3).every(Boolean)&&piped.slice(3).every(x=>x==='');
+    // R114 (real 2026-10-27, order ae647cce, product 1468513946108454914): "username-----password-----2FA" — exactly three
+    // non-empty fields between two runs of five dashes; anything else with such a run is refused.
+    const dashed=line.split('-----');
+    const parts=pipedOk?piped.slice(0,3):line.includes('-----')?(dashed.length===3&&dashed.every(Boolean)?dashed:[]):line.split(':');
+    if(parts.length!==3)throw new DuckError('delivery_format');
     let username:string,password:string,twoFactor:string;
     // This supplier appends five empty optional fields after the 2FA secret.
     // Accept that exact suffix, never merge non-empty extra credential fields.
