@@ -6,7 +6,7 @@ import {config} from '../config';
 import {AppError} from '../core/errors';
 import {browserCapacity,closeIdleWindow,closeWindow,listWindows,type GrowWindow} from './engine';
 import {log} from '../core/logger';
-import {BatchRotation,BATCH_WINDOWS,createBatchPlan,type BatchPlan} from './batch-rotation';
+import {BatchRotation,BATCH_SIZE,BATCH_WINDOWS,createBatchPlan,type BatchPlan} from './batch-rotation';
 import {collectedCsv,csvCell,DEFAULT_SEED_RULES} from './locale';
 import {Rotation,rotationTotals,type RotationOptions,type RotationRecord} from './rotation';
 import {DEFAULT_OPTIONS,GrowRunner,LIVE_RUN,type GrowOptions,type GrowRunSummary,type GrowStatus} from './runner';
@@ -53,9 +53,10 @@ const SCHEDULE_GRACE_MS=60*60_000;
 
 const BatchEmail=z.string().max(128).regex(/^[^\s@/\\,;|]+@[^\s@/\\,;|]+$/);
 const BatchBody=z.object({
+ startBatch:z.number().int().min(1).default(1),
  emails:z.array(BatchEmail).min(1).max(100)
   .refine(emails=>new Set(emails).size===emails.length,{message:'批次账号不能重复'}),
-});
+}).refine(b=>b.startBatch<=Math.ceil(b.emails.length/BATCH_SIZE),{path:['startBatch'],message:'所选起始批次不存在'});
 const BatchAction=z.object({email:BatchEmail,action:z.enum(['pause','continue','retry'])});
 
 const ACTIVE=['starting','running','stopping'];
@@ -241,7 +242,7 @@ export class GrowService implements OnModuleDestroy{
    if(b.emails.some(email=>!windows.some(w=>w.email===email))){
     throw new AppError('window_not_found','批次中包含找不到的浏览器窗口，请刷新后重选',404);
    }
-   const batch=this.makeBatch(createBatchPlan(b.emails,Date.now()));
+   const batch=this.makeBatch(createBatchPlan(b.emails,Date.now(),b.startBatch));
    batch.persist();
    this.batch=batch;
    this.startBatchTimer();

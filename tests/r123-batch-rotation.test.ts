@@ -10,7 +10,7 @@ const start=Date.parse('2026-11-18T00:00:00Z');
 const emails=Array.from({length:23},(_,i)=>`account-${i+1}@example.com`);
 const later=()=>new Promise<void>(resolve=>setImmediate(resolve));
 
-function fixture(selected=emails){
+function fixture(selected=emails,startBatch=1){
  let now=start;
  let save:BatchPlan|undefined;
  const archived:RotationRecord[]=[];
@@ -37,7 +37,7 @@ function fixture(selected=emails){
    return runner;
   },
  };
- const schedule=new BatchRotation(deps,createBatchPlan(selected,now));
+ const schedule=new BatchRotation(deps,createBatchPlan(selected,now,startBatch));
  const step=async(ms=20_000)=>{now+=ms;await schedule.tick();await later();};
  const finish=(i:number,end:GrowStatus['endReason']='warm_done',error:string|null=null)=>{
   const status=runners[i].status;
@@ -57,6 +57,21 @@ test('batch grouping keeps the selected order and accommodates an additional bat
  const groups=groupBatchWindows(emails);
  assert.deepEqual(groups.map(group=>group.length),[10,10,3]);
  assert.deepEqual(groups.flat(),emails);
+});
+
+test('starting at batch two keeps group numbers and wraps after the last batch',async()=>{
+ const f=fixture(emails,2);
+ assert.equal(f.schedule.info().batch,2);
+ assert.equal(f.schedule.info().batchEndsAt,new Date(start+DAY).toISOString());
+ await f.step(0);
+ assert.equal(f.runners[0].email,emails[10]);
+ f.finish(0);
+ await f.step(DAY);
+ await f.step(0);
+ assert.equal(f.schedule.info().batch,3);
+ await f.step(DAY);
+ assert.equal(f.schedule.info().batch,1);
+ assert.deepEqual(f.schedule.plan.groups.flat(),emails);
 });
 
 test('warming uses four slots, waits for actual closure, and serves earlier completed windows first',async()=>{

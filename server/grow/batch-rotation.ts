@@ -25,6 +25,7 @@ export type BatchPlan={
  state:'running'|'stopping'|'stopped';
  startedAt:string;
  endedAt:string|null;
+ startBatch?:number;
  groups:string[][];
  holds:Record<string,Hold>;
  day:Day;
@@ -46,18 +47,19 @@ const hasWarmEnd=(reason?:string|null)=>reason==='warm_done'||reason==='warm_tim
 export function groupBatchWindows(emails:string[]){
  return Array.from({length:Math.ceil(emails.length/BATCH_SIZE)},(_,i)=>emails.slice(i*BATCH_SIZE,(i+1)*BATCH_SIZE));
 }
-function newDay(groups:string[][],firstStart:number,ordinal:number):Day{
- const emails=groups[ordinal%groups.length];
+function newDay(groups:string[][],firstStart:number,ordinal:number,startBatch:number):Day{
+ const index=(startBatch-1+ordinal)%groups.length;
+ const emails=groups[index];
  const start=firstStart+ordinal*DAY;
  const opts:RotationOptions={kind:'collect',emails,concurrency:BATCH_WINDOWS,perWindowMinutes:120,totalCount:0,totalMinutes:BATCH_HOURS*60,
   warm:'fresh',lowPages:5,lowNew:1,countryHour:DEFAULT_OPTIONS.countryHour,minFollowers:DEFAULT_SEED_RULES.minFollowers,maxFollowers:DEFAULT_SEED_RULES.maxFollowers};
  const rotation:RotationRecord={id:String(start),state:'running',phase:'warm',startedAt:time(start),endsAt:time(start+DAY),endedAt:null,
-  endReason:null,opts,collected:0,turns:[],excluded:{},log:[],batch:{number:ordinal%groups.length+1,total:groups.length}};
+  endReason:null,opts,collected:0,turns:[],excluded:{},log:[],batch:{number:index+1,total:groups.length}};
  return {ordinal,rotation,members:Object.fromEntries(emails.map(email=>[email,{warmed:false}])),queue:[...emails],closing:[]};
 }
-export function createBatchPlan(emails:string[],now:number):BatchPlan{
+export function createBatchPlan(emails:string[],now:number,startBatch=1):BatchPlan{
  const groups=groupBatchWindows(emails);
- return {id:String(now),state:'running',startedAt:time(now),endedAt:null,groups,holds:{},day:newDay(groups,now,0)};
+ return {id:String(now),state:'running',startedAt:time(now),endedAt:null,groups,startBatch,holds:{},day:newDay(groups,now,0,startBatch)};
 }
 
 export class BatchRotation{
@@ -221,7 +223,7 @@ export class BatchRotation{
   if(manual){this.plan.state='stopped';this.plan.endedAt=time(now);this.persist();return;}
   const firstStart=Date.parse(this.plan.startedAt);
   const ordinal=Math.floor((now-firstStart)/DAY);
-  this.plan.day=newDay(this.plan.groups,firstStart,ordinal);
+  this.plan.day=newDay(this.plan.groups,firstStart,ordinal,this.plan.startBatch??1);
   this.lastLaunch=-Infinity;
   this.note(`第 ${this.rotation.batch!.number} 批开始`);
   this.persist();

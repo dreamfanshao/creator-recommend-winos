@@ -1,5 +1,5 @@
 import {useState,type ReactNode} from 'react';
-import {Button,Empty,Form,Popconfirm,Progress,Segmented,Space,Table,Tag} from 'antd';
+import {Button,Empty,Form,Popconfirm,Progress,Radio,Segmented,Space,Table,Tag} from 'antd';
 import {ClockCircleOutlined,PauseOutlined,PlayCircleOutlined,ReloadOutlined} from '@ant-design/icons';
 import {fmt} from './api';
 
@@ -109,24 +109,27 @@ export function BatchQueue({plan,onAction,onSetup,canSetUp}:{
 }
 
 export function BatchSetup({emails,renderQueue,onStart}:{
- emails:string[];renderQueue:()=>ReactNode;onStart:(values:{emails:string[]})=>Promise<void>;
+ emails:string[];renderQueue:()=>ReactNode;onStart:(values:{emails:string[];startBatch:number})=>Promise<void>;
 }){
  const [form]=Form.useForm<{emails:string[]}>();
  const [submitting,setSubmitting]=useState(false);
+ const [preferredBatch,setPreferredBatch]=useState(1);
  const selected=Form.useWatch('emails',form)??emails;
  const groups=Array.from({length:Math.ceil(selected.length/batchSize)},(_,i)=>selected.slice(i*batchSize,(i+1)*batchSize));
+ const startBatch=Math.max(1,Math.min(preferredBatch,groups.length));
  return <Form form={form} layout="vertical" initialValues={{emails}} onFinish={async values=>{
   setSubmitting(true);
-  try{await onStart(values);}finally{setSubmitting(false);}
+  try{await onStart({...values,startBatch});}finally{setSubmitting(false);}
  }}>
   <div className="batch-rules">
    <div><strong>{batchSize} 个</strong><span>每批账号</span></div>
    <div><strong>4 个</strong><span>并发窗口</span></div>
    <div><strong>24 小时</strong><span>切换批次</span></div>
   </div>
-  <div className="batch-chips" aria-label="批次预览">
-   {groups.map((group,index)=><Tag color={index===0?'blue':undefined} key={index}>第 {index+1} 批 · {group.length} 个</Tag>)}
-  </div>
+  {groups.length>0&&<Form.Item label={<span id="batch-start-label">起始批次</span>}>
+   <Radio.Group aria-labelledby="batch-start-label" value={startBatch} onChange={e=>setPreferredBatch(e.target.value)}
+    optionType="button" buttonStyle="solid" options={groups.map((group,i)=>({value:i+1,label:`第 ${i+1} 批 · ${group.length} 个`}))}/>
+  </Form.Item>}
   <Form.Item name="emails" label="窗口与批次顺序" rules={[{required:true,message:'请至少选择一个窗口'}]}>
    {renderQueue()}
   </Form.Item>
@@ -136,6 +139,6 @@ export function BatchSetup({emails,renderQueue,onStart}:{
    <span>单轮采集最多 2 小时</span>
    <span>连续 5 页无新博主，换下一个</span>
   </div>
-  <Button block htmlType="submit" type="primary" size="large" loading={submitting} icon={<PlayCircleOutlined aria-hidden/>}>启动批次轮动</Button>
+  <Button block htmlType="submit" type="primary" size="large" loading={submitting} icon={<PlayCircleOutlined aria-hidden/>} disabled={!groups.length}>{groups.length?`从第 ${startBatch} 批开始轮动`:'启动批次轮动'}</Button>
  </Form>;
 }
